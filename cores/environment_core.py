@@ -3,21 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import math
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from html import escape as html_escape
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import parse_qsl, quote
+from urllib.parse import quote
 
 from helpers import extract_json, llm_structured_chat, redis_client
 from tateros import integration_store as integration_store_module
 
-__version__ = "1.6.5"
+__version__ = "1.6.7"
 MIN_TATER_VERSION = "59"
 CORE_DESCRIPTION = "AI-interpreted weather orchestration across local sensors, configured providers, forecasts, and named-place lookups."
 TAGS = ["environment", "weather", "ecowitt", "telemetry"]
@@ -120,6 +119,8 @@ ENVIRONMENT_CAPABILITY_CATEGORIES = {
     "relative_humidity": "humidity",
     "pressure": "pressure",
     "atmospheric_pressure": "pressure",
+    "wind_speed": "wind",
+    "precipitation_rate": "rain",
     "battery": "battery",
     "battery_level": "battery",
     "illuminance": "solar",
@@ -152,49 +153,8 @@ PROVIDER_LABELS = {
     "hue": "Philips Hue",
     "homeassistant": "Home Assistant",
     "weather_api": "WeatherAPI.com",
+    "wunderground": "Weather Underground",
     "environment": "Environment",
-}
-
-ECOWITT_FIELD_META: Dict[str, Tuple[str, str, str]] = {
-    "tempf": ("Outdoor Temperature", "temperature", "F"),
-    "tempinf": ("Indoor Temperature", "temperature", "F"),
-    "dewptf": ("Dew Point", "temperature", "F"),
-    "feelslikef": ("Feels Like", "temperature", "F"),
-    "windchillf": ("Wind Chill", "temperature", "F"),
-    "heatindexf": ("Heat Index", "temperature", "F"),
-    "humidity": ("Outdoor Humidity", "humidity", "%"),
-    "humidityin": ("Indoor Humidity", "humidity", "%"),
-    "baromrelin": ("Relative Pressure", "pressure", "inHg"),
-    "baromabsin": ("Absolute Pressure", "pressure", "inHg"),
-    "winddir": ("Wind Direction", "wind", "deg"),
-    "windspeedmph": ("Wind Speed", "wind", "mph"),
-    "windgustmph": ("Wind Gust", "wind", "mph"),
-    "maxdailygust": ("Max Daily Gust", "wind", "mph"),
-    "rainratein": ("Rain Rate", "rain", "in/hr"),
-    "eventrainin": ("Event Rain", "rain", "in"),
-    "hourlyrainin": ("Hourly Rain", "rain", "in"),
-    "dailyrainin": ("Daily Rain", "rain", "in"),
-    "weeklyrainin": ("Weekly Rain", "rain", "in"),
-    "monthlyrainin": ("Monthly Rain", "rain", "in"),
-    "yearlyrainin": ("Yearly Rain", "rain", "in"),
-    "totalrainin": ("Total Rain", "rain", "in"),
-    "rrain_piezo": ("Piezo Rain Rate", "rain", "mm/hr"),
-    "erain_piezo": ("Piezo Event Rain", "rain", "mm"),
-    "hrain_piezo": ("Piezo Hourly Rain", "rain", "mm"),
-    "drain_piezo": ("Piezo Daily Rain", "rain", "mm"),
-    "wrain_piezo": ("Piezo Weekly Rain", "rain", "mm"),
-    "mrain_piezo": ("Piezo Monthly Rain", "rain", "mm"),
-    "yrain_piezo": ("Piezo Yearly Rain", "rain", "mm"),
-    "last24hrain_piezo": ("Piezo Last 24h Rain", "rain", "mm"),
-    "srain_piezo": ("Rain State", "rain", ""),
-    "solarradiation": ("Solar Radiation", "solar", "W/m2"),
-    "uv": ("UV Index", "solar", ""),
-    "lightning": ("Lightning Distance", "lightning", "mi"),
-    "lightning_num": ("Lightning Strikes", "lightning", ""),
-    "lightning_time": ("Last Lightning", "lightning", ""),
-    "co2": ("CO2", "air", "ppm"),
-    "pm25_ch1": ("PM2.5 Channel 1", "air", "ug/m3"),
-    "pm25_avg_24h_ch1": ("PM2.5 24h Channel 1", "air", "ug/m3"),
 }
 
 CATEGORY_LABELS = {
@@ -354,9 +314,6 @@ def _load_settings(client: Any = None) -> Dict[str, Any]:
     except Exception:
         raw = {}
     return {
-        "ecowitt_passkey": _text(raw.get("ECOWITT_PASSKEY")),
-        "ecowitt_outdoor_area": _text(raw.get("ENVIRONMENT_ECOWITT_OUTDOOR_AREA")) or "Outside",
-        "ecowitt_indoor_area": _text(raw.get("ENVIRONMENT_ECOWITT_INDOOR_AREA")) or "Inside",
         "temperature_unit": _temperature_unit(raw.get("ENVIRONMENT_TEMPERATURE_UNIT"), DEFAULT_TEMPERATURE_UNIT),
         "integration_poll_seconds": _as_int(
             raw.get("ENVIRONMENT_INTEGRATION_POLL_SECONDS"),
@@ -388,32 +345,6 @@ def _settings_field_rows(
         provider_snapshots=provider_snapshots,
         selected_sensors=selected_sensors,
     ) + _retention_settings_field_rows(settings)
-
-
-def _ecowitt_settings_field_rows(settings: Dict[str, Any]) -> List[Dict[str, Any]]:
-    return [
-        {
-            "key": "ECOWITT_PASSKEY",
-            "label": "Ecowitt PASSKEY",
-            "type": "password",
-            "value": _text(settings.get("ecowitt_passkey")),
-            "description": "Optional. If set, inbound Ecowitt uploads must include this PASSKEY.",
-        },
-        {
-            "key": "ENVIRONMENT_ECOWITT_OUTDOOR_AREA",
-            "label": "Outdoor Area",
-            "type": "text",
-            "value": _text(settings.get("ecowitt_outdoor_area")) or "Outside",
-            "description": "Area label applied to outdoor Ecowitt readings.",
-        },
-        {
-            "key": "ENVIRONMENT_ECOWITT_INDOOR_AREA",
-            "label": "Indoor Area",
-            "type": "text",
-            "value": _text(settings.get("ecowitt_indoor_area")) or "Inside",
-            "description": "Area label applied to indoor Ecowitt readings.",
-        },
-    ]
 
 
 def _source_runtime_field_rows(settings: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -500,19 +431,6 @@ def _retention_settings_field_rows(settings: Dict[str, Any]) -> List[Dict[str, A
     ]
 
 
-def _parse_dateutc(value: Any) -> Optional[float]:
-    text = _text(value).replace("+", " ")
-    if not text:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-        try:
-            dt = datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
-            return dt.timestamp()
-        except Exception:
-            continue
-    return None
-
-
 def _format_ts(ts: Any) -> str:
     value = _as_float(ts)
     if not value:
@@ -534,21 +452,6 @@ def _age_label(ts: Any) -> str:
     if hours < 48:
         return f"{round(hours, 1)}h ago"
     return f"{int(hours / 24)}d ago"
-
-
-def _passkey_hash(value: Any) -> str:
-    text = _text(value)
-    if not text:
-        return ""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _source_id_from_payload(payload: Dict[str, Any]) -> str:
-    pass_hash = _passkey_hash(payload.get("PASSKEY") or payload.get("passkey"))
-    if pass_hash:
-        return f"ecowitt:{pass_hash[:12]}"
-    model = _clean_key(payload.get("model") or payload.get("stationtype"))
-    return f"ecowitt:{model or 'unknown'}"
 
 
 def _value_label(value: Any, unit: str = "") -> str:
@@ -652,122 +555,6 @@ def _humanize_key(key: str) -> str:
     text = key.replace("_", " ")
     text = re.sub(r"([a-z]+)(\d+)$", r"\1 \2", text)
     return " ".join(part.upper() if part in {"uv", "pm25", "co2"} else part.capitalize() for part in text.split())
-
-
-def _ecowitt_dynamic_meta(key: str) -> Tuple[str, str, str]:
-    token = _clean_key(key)
-    if token in ECOWITT_FIELD_META:
-        return ECOWITT_FIELD_META[token]
-    if re.fullmatch(r"temp\d+f", token):
-        return (f"Temperature {token[4:-1]}", "temperature", "F")
-    if re.fullmatch(r"humidity\d+", token):
-        return (f"Humidity {token[8:]}", "humidity", "%")
-    if re.fullmatch(r"soiltemp\d+f", token):
-        return (f"Soil Temperature {token[8:-1]}", "soil", "F")
-    if re.fullmatch(r"soilmoisture\d+", token):
-        return (f"Soil Moisture {token[12:]}", "soil", "%")
-    if token.startswith("pm25_"):
-        return (_humanize_key(token), "air", "ug/m3")
-    if token.startswith("leak"):
-        return (_humanize_key(token), "leak", "")
-    if token.endswith("batt") or token.endswith("battery") or "batt" in token:
-        return (_humanize_key(token), "battery", "")
-    if token in {"stationtype", "model", "freq", "dateutc"}:
-        return (_humanize_key(token), "system", "")
-    return (_humanize_key(token), "other", "")
-
-
-def _is_low_battery(key: str, value: Any) -> bool:
-    number = _as_float(value)
-    if number is None:
-        return _text(value).lower() in {"low", "1", "true", "bad"}
-    token = _clean_key(key)
-    if token.endswith("batt") and number in {0.0, 1.0}:
-        return number == 1.0
-    return number <= 1.2 if number > 0 else False
-
-
-def _battery_status_label(key: str, value: Any) -> str:
-    token = _clean_key(key)
-    number = _as_float(value)
-    if token.endswith("batt") and number in {0.0, 1.0}:
-        return "Low" if number == 1.0 else "OK"
-    return _value_label(value)
-
-
-def _normalize_ecowitt_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    clean: Dict[str, Any] = {}
-    for key, value in (payload or {}).items():
-        raw_key = _text(key)
-        if not raw_key:
-            continue
-        clean[raw_key] = _text(value)
-
-    now_ts = time.time()
-    sample_ts = _parse_dateutc(clean.get("dateutc")) or now_ts
-    passkey = clean.get("PASSKEY") or clean.get("passkey")
-    pass_hash = _passkey_hash(passkey)
-    source_id = _source_id_from_payload(clean)
-
-    readings: List[Dict[str, Any]] = []
-    raw_safe: Dict[str, Any] = {}
-    for key, value in clean.items():
-        key_l = _clean_key(key)
-        if key_l == "passkey":
-            raw_safe["PASSKEY"] = f"sha256:{pass_hash[:12]}" if pass_hash else ""
-            continue
-        label, category, unit = _ecowitt_dynamic_meta(key_l)
-        display_value = _battery_status_label(key_l, value) if category == "battery" else _value_label(value, unit)
-        row = {
-            "key": key_l,
-            "label": label,
-            "category": category,
-            "unit": unit,
-            "value": _as_float(value) if _as_float(value) is not None else _text(value),
-            "display": display_value,
-        }
-        if category == "battery":
-            row["tone"] = "danger" if _is_low_battery(key_l, value) else "good"
-        readings.append(row)
-        raw_safe[key] = value
-
-    readings.sort(key=lambda row: (str(row.get("category") or ""), str(row.get("label") or "")))
-    return {
-        "provider": "ecowitt",
-        "source_id": source_id,
-        "stationtype": _text(clean.get("stationtype")),
-        "model": _text(clean.get("model")),
-        "frequency": _text(clean.get("freq")),
-        "received_at": now_ts,
-        "sample_time": sample_ts,
-        "sample_time_text": _format_ts(sample_ts),
-        "passkey_hash": pass_hash,
-        "readings": readings,
-        "raw": raw_safe,
-    }
-
-
-def _ecowitt_area_for_key(key: Any, settings: Dict[str, Any]) -> str:
-    token = _clean_key(key)
-    indoor_area = _text(settings.get("ecowitt_indoor_area")) or "Inside"
-    outdoor_area = _text(settings.get("ecowitt_outdoor_area")) or "Outside"
-    if token in {"tempinf", "humidityin", "baromabsin"} or token.endswith("in"):
-        return indoor_area
-    if token in {"stationtype", "model", "freq", "dateutc"} or "batt" in token:
-        return ""
-    return outdoor_area
-
-
-def _apply_ecowitt_areas(snapshot: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, Any]:
-    if not isinstance(snapshot, dict):
-        return {}
-    for row in snapshot.get("readings") or []:
-        if not isinstance(row, dict):
-            continue
-        area = _ecowitt_area_for_key(row.get("key"), settings)
-        if area:
-            row["area"] = area
-    return snapshot
 
 
 def _provider_label(provider: Any) -> str:
@@ -1954,7 +1741,11 @@ def _generic_unit_for_category(
     if category == "pressure":
         if detail_unit and _temperature_unit(detail_unit, "") not in {"C", "F"}:
             return detail_unit
-        return _unit_hint(flat, "pressure", "")
+        return _text(details.get("pressure_unit")) or _unit_hint(flat, "pressure", "")
+    if category == "wind":
+        return _text(details.get("wind_speed_unit")) or detail_unit
+    if category == "rain":
+        return _text(details.get("precipitation_rate_unit")) or detail_unit
     if category == "solar":
         if detail_unit.lower() in {"lx", "lux"}:
             return detail_unit
@@ -1982,6 +1773,8 @@ def _generic_numeric_value(device: Dict[str, Any], category: str) -> Tuple[Optio
         ),
         "humidity": ("humidity", "relative_humidity", "current_humidity", "humidity_percent"),
         "pressure": ("pressure", "atmospheric_pressure", "barometric_pressure"),
+        "wind": ("wind_speed",),
+        "rain": ("precipitation_rate",),
         "battery": ("battery", "battery_level", "battery_percent", "battery_percentage"),
         "solar": ("illuminance", "lux", "light_level", "uv"),
         "air": ("aqi", "air_quality", "pm25", "pm2_5", "co2"),
@@ -2066,6 +1859,10 @@ def _generic_integration_device_readings(provider: str, device: Dict[str, Any]) 
             )
         )
         rows[-1]["value_path"] = value_path
+    observed_at = _as_float(details.get("observed_at"))
+    if observed_at is not None and observed_at > 0:
+        for row in rows:
+            row["_source_sample_time"] = observed_at
     return rows
 
 
@@ -2756,6 +2553,10 @@ def _poll_generic_integration(provider: str, client: Any = None) -> Dict[str, An
         raw=raw,
         model=_provider_label(provider_key),
     )
+    observation_times = [row.get("_source_sample_time") for row in readings]
+    if all(observation_times):
+        snapshot["sample_time"] = max(observation_times)
+        snapshot["sample_time_text"] = _format_ts(snapshot["sample_time"])
     _store_snapshot(snapshot, client, provider_key=provider_key)
     logger.info("[Environment] %s poll stored %d readings.", _provider_label(provider_key), len(readings))
     return {
@@ -2787,7 +2588,7 @@ def _poll_enabled_integrations(client: Any = None) -> Dict[str, Any]:
             results.append(poller(client))
     for provider in sorted(selected_providers - set(pollers) - {"ecowitt", "weather_api"}):
         results.append(_poll_generic_integration(provider, client))
-    if forecast_provider == "weather_api":
+    if forecast_provider == "weather_api" and integration_store_module.get_integration_enabled("weather_api"):
         results.append(_poll_weather_api(client))
     if not results:
         return {"ok": True, "message": "No integration sensors or forecast providers are enabled.", "results": []}
@@ -3070,6 +2871,7 @@ def _provider_status_rows(
     provider_snapshots: Dict[str, Dict[str, Any]],
     client: Any = None,
 ) -> List[Dict[str, str]]:
+    ecowitt_configured, ecowitt_message = _generic_integration_configured("ecowitt", client)
     unifi_configured, unifi_message = _unifi_protect_configured(client)
     ecobee_configured, ecobee_message = _ecobee_homekit_configured()
     hue_configured, hue_message = _hue_configured(client)
@@ -3087,8 +2889,9 @@ def _provider_status_rows(
     specs = [
         {
             "provider": "ecowitt",
-            "configured": True,
-            "setup": "Webhook receiver",
+            "configured": ecowitt_configured,
+            "setup": ecowitt_message,
+            "selected": "Station uploads",
         },
         {
             "provider": "unifi_protect",
@@ -3147,7 +2950,7 @@ def _provider_status_rows(
                 "last_sample": _age_label(snapshot.get("received_at")) if snapshot else "never",
                 "readings": str(reading_count) if snapshot else "-",
                 "selected": _text(spec.get("selected"))
-                or (str(selected_counts.get(provider, 0)) if provider != "ecowitt" else "Webhook"),
+                or str(selected_counts.get(provider, 0)),
             }
         )
     return rows
@@ -4197,7 +4000,6 @@ def _environment_manager_ui(
     received_at = snapshot.get("received_at") if has_snapshot else 0
     stale_after_s = int(settings.get("stale_after_minutes") or DEFAULT_STALE_AFTER_MINUTES) * 60
     is_stale = bool(received_at and (time.time() - float(received_at)) > stale_after_s)
-    webhook_path = "/api/cores/environment_core/webhook/ecowitt"
     current_condition_rows = _reading_rows_by_keys(
         snapshot,
         (
@@ -4300,6 +4102,8 @@ def _environment_manager_ui(
             "group": "overview",
             "title": "Tater Weather Now",
             "subtitle": _reading_display(current_condition_snapshot, "weather_api_condition", "Live weather"),
+            **({"detail": "Data provided by Weather Underground."}
+               if _clean_key(live_station_snapshot.get("provider")) == "wunderground" else {}),
             "sections": current_condition_sections,
         }
         if current_condition_sections
@@ -4498,7 +4302,7 @@ def _environment_manager_ui(
             "detail": (
                 f"The patch was last checked {_age_label(received_at)}."
                 if has_snapshot
-                else f"Point Ecowitt custom server uploads at {webhook_path}."
+                else "Enable an integration or add a sensor source to start collecting readings."
             ),
             "hero_badges": overview_badges,
             "summary_rows": overview_summary_rows,
@@ -4661,31 +4465,6 @@ def _environment_manager_ui(
             "run_label": "Poll Now",
         },
         {
-            "id": "source:ecowitt",
-            "group": "source",
-            "title": "Ecowitt Upload Target",
-            "subtitle": "Custom Server receiver",
-            "detail": "Configure WS View Plus or the Ecowitt web UI to use Ecowitt protocol and this Tater path.",
-            "sections": [
-                {
-                    "label": "Receiver",
-                    "inline": True,
-                    "fields": [
-                        {"key": "path", "label": "Path", "type": "text", "value": webhook_path, "read_only": True},
-                        {"key": "method", "label": "Method", "type": "text", "value": "POST", "read_only": True},
-                        {"key": "protocol", "label": "Protocol", "type": "text", "value": "Ecowitt", "read_only": True},
-                    ],
-                },
-                {
-                    "label": "Labels & Security",
-                    "inline": True,
-                    "fields": _ecowitt_settings_field_rows(settings),
-                },
-            ],
-            "save_action": "environment_save_settings",
-            "save_label": "Save Ecowitt",
-        },
-        {
             "id": "source:discovery",
             "group": "source",
             "title": "Sensor Discovery",
@@ -4818,7 +4597,7 @@ def _environment_manager_ui(
                 fields=[
                     _trend_image_field(history, "windspeedmph", "Wind Speed", "Recent sustained wind speed.", color_token="wind"),
                     _trend_image_field(history, "windgustmph", "Wind Gust", "Recent wind gust readings.", color_token="wind"),
-                    _trend_image_field(history, "maxdailygust", "Max Daily Gust", "Daily maximum gust reported by Ecowitt.", color_token="wind"),
+                    _trend_image_field(history, "maxdailygust", "Max Daily Gust", "Daily maximum wind gust.", color_token="wind"),
                 ],
             ),
             _trend_card(
@@ -4894,7 +4673,7 @@ def get_htmlui_tab_data(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
     provider_labels = [_provider_label(provider) for provider in provider_order if provider_snapshots.get(provider)]
 
     return {
-        "summary": "Local environment telemetry from Ecowitt and enabled integration sensors.",
+        "summary": "Local environment telemetry from enabled integrations.",
         "stats": [
             {"label": "Sources", "value": ", ".join(provider_labels) if provider_labels else "Waiting"},
             {"label": "Last Sample", "value": _age_label(received_at)},
@@ -4909,19 +4688,6 @@ def get_htmlui_tab_data(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
         "empty_message": "No environment telemetry has reached Tater yet.",
         "ui": _environment_manager_ui(snapshot, history, client, provider_snapshots),
     }
-
-
-def _payload_from_webhook(payload: Dict[str, Any], body: str = "") -> Dict[str, Any]:
-    values: Dict[str, Any] = {}
-    if isinstance(payload, dict):
-        for key, value in payload.items():
-            if isinstance(value, list):
-                values[key] = value[-1] if value else ""
-            else:
-                values[key] = value
-    if not values and body:
-        values.update({key: value for key, value in parse_qsl(body, keep_blank_values=True)})
-    return values
 
 
 def _action_values(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -4941,9 +4707,6 @@ def _action_values(payload: Dict[str, Any]) -> Dict[str, Any]:
 def _save_environment_settings(payload: Dict[str, Any], client: Any = None) -> Dict[str, Any]:
     values = _action_values(payload)
     text_keys = (
-        "ECOWITT_PASSKEY",
-        "ENVIRONMENT_ECOWITT_OUTDOOR_AREA",
-        "ENVIRONMENT_ECOWITT_INDOOR_AREA",
         "ENVIRONMENT_TEMPERATURE_UNIT",
         "ENVIRONMENT_CURRENT_CONDITION_LIVE_SOURCE",
         "ENVIRONMENT_CURRENT_CONDITION_CONDITION_SOURCE",
@@ -5064,33 +4827,25 @@ def handle_core_webhook(
     redis_client=None,
     **_kwargs,
 ) -> Dict[str, Any]:
-    client = redis_client or globals().get("redis_client")
-    hook = _clean_key(webhook)
-    if hook != "ecowitt":
+    """Forward the legacy Ecowitt URL on Tater builds without integration webhooks."""
+    if webhook != "ecowitt":
         raise KeyError(f"Unsupported Environment Core webhook: {webhook}")
-
-    settings = _load_settings(client)
-    incoming = _payload_from_webhook(payload, body=body)
-    if query:
-        for key, value in query.items():
-            incoming.setdefault(key, value)
-    if not incoming:
-        raise ValueError("Ecowitt upload did not include any readings.")
-
-    configured_passkey = _text(settings.get("ecowitt_passkey"))
-    incoming_passkey = _text(incoming.get("PASSKEY") or incoming.get("passkey"))
-    if configured_passkey and incoming_passkey != configured_passkey:
-        raise ValueError("Ecowitt PASSKEY did not match Environment Core settings.")
-
-    snapshot = _apply_ecowitt_areas(_normalize_ecowitt_payload(incoming), settings)
-    _store_snapshot(snapshot, client)
-    logger.info("[Environment] Ecowitt upload stored from %s with %d readings.", snapshot.get("source_id"), len(snapshot.get("readings") or []))
+    module = integration_store_module.integration_module("ecowitt", auto_restore=False)
+    receive_upload = getattr(module, "receive_upload", None)
+    if not callable(receive_upload):
+        raise ValueError("Install and enable Ecowitt in Tater Integrations.")
+    client = redis_client or globals()["redis_client"]
+    try:
+        snapshot = receive_upload(payload=payload, query=query, body=body, client=client)
+    except PermissionError as exc:
+        raise ValueError(str(exc)) from exc
+    _store_snapshot(snapshot, client, provider_key="ecowitt")
     return {
         "ok": True,
         "message": "OK",
         "provider": "ecowitt",
-        "reading_count": len(snapshot.get("readings") or []),
-        "source_id": snapshot.get("source_id"),
+        "reading_count": len(snapshot["readings"]),
+        "source_id": snapshot["source_id"],
     }
 
 
@@ -6029,7 +5784,7 @@ def run(stop_event: Optional[object] = None) -> None:
             forecast_provider = _clean_key(settings.get("forecast_provider")) or "weather_api"
             forecast_ready = forecast_provider == "weather_api" and _weather_api_configured(redis_client)[0]
             integrations_enabled = any(
-                _clean_key(row.get("provider")) in {"unifi_protect", "ecobee_homekit", "hue", "homeassistant"}
+                _clean_key(row.get("provider")) not in {"", "ecowitt", "weather_api"}
                 and _as_bool(row.get("enabled"), True)
                 for row in _load_selected_sensors(redis_client)
             ) or forecast_ready

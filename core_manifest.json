@@ -63,7 +63,7 @@
       "id": "environment",
       "name": "Environment Core",
       "module_key": "environment_core",
-      "version": "1.6.5",
+      "version": "1.6.7",
       "min_tater_version": "59",
       "description": "AI-interpreted weather orchestration across local sensors, configured providers, forecasts, and named-place lookups.",
       "settings_category": "Environment Core Settings",
@@ -76,7 +76,7 @@
         "telemetry"
       ],
       "entry": "cores/environment_core.py",
-      "sha256": "e65207a3e61cdf0693014407145f136b3aa141b1baf82150f1f839c04c5a8ad7"
+      "sha256": "4b0790180a3c175961aea889ba7d31a40e2d4952cc6f3025975f59261eaae970"
     },
     {
       "id": "guardian",
