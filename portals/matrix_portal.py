@@ -76,7 +76,7 @@ except Exception:
 
 # --- Markdown rendering (required) ---
 from markdown_it import MarkdownIt
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 
 MATRIX_STREAM_EDIT_INTERVAL_SEC = 1.75
 MATRIX_STREAM_MAX_UPDATES = 20
@@ -699,6 +699,7 @@ class _MatrixReplyStream:
         self.max_updates = max(2, int(max_updates or MATRIX_STREAM_MAX_UPDATES))
         self.loop = asyncio.get_running_loop()
         self.text = ""
+        self.status_text = ""
         self.chunk_count = 0
         self.event_id = ""
         self.last_sent_text = ""
@@ -707,6 +708,32 @@ class _MatrixReplyStream:
         self.closed = False
         self._start_task: Optional[asyncio.Task] = None
         self._flush_task: Optional[asyncio.Task] = None
+
+    def on_terminal_status(self, wait_text: str, payload: Dict[str, Any]) -> None:
+        phase = str(payload.get("phase") or "")
+        if self.closed or self.chunk_count >= 2 or phase in {
+            "spudex_completed", "spudex_answered", "spudex_blocked", "spudex_failed",
+        }:
+            return
+        if phase.startswith("spudex_"):
+            text = " ".join(wait_text.split())
+            if not text:
+                return
+            status = f"Terminal · {text}"
+        elif self.status_text:
+            return
+        else:
+            status = "Starting Terminal."
+        if status == self.status_text:
+            return
+        self.status_text = status
+        if self._start_task is None:
+            self._start_task = asyncio.create_task(self._start())
+        else:
+            self._schedule_flush()
+
+    def _preview_text(self) -> str:
+        return self.text if self.chunk_count >= 2 else self.status_text
 
     def on_chunk(self, chunk: str) -> None:
         text = str(chunk or "")
@@ -722,13 +749,13 @@ class _MatrixReplyStream:
             return
         self.text += text
         self.chunk_count += 1
-        if self.chunk_count == 2:
+        if self.chunk_count == 2 and self._start_task is None:
             self._start_task = asyncio.create_task(self._start())
-        elif self.chunk_count > 2:
+        elif self.chunk_count >= 2:
             self._schedule_flush()
 
     async def _start(self) -> None:
-        snapshot = self.text
+        snapshot = self._preview_text()
         try:
             self.event_id = await self.platform._send_stream_text_event(
                 self.room_id,
@@ -742,11 +769,11 @@ class _MatrixReplyStream:
             logger.debug("[Matrix] streamed reply preview failed: %s", exc)
             self.event_id = ""
         finally:
-            if not self.closed and self.event_id and self.text != snapshot:
+            if not self.closed and self.event_id and self._preview_text() != snapshot:
                 asyncio.get_running_loop().call_soon(self._schedule_flush)
 
     def _schedule_flush(self) -> None:
-        if self.closed or self.chunk_count < 2 or self.update_count >= self.max_updates:
+        if self.closed or not self._preview_text() or self.update_count >= self.max_updates:
             return
         if self._flush_task is not None and not self._flush_task.done():
             return
@@ -767,7 +794,7 @@ class _MatrixReplyStream:
                 await asyncio.sleep(delay)
             if self.closed or self.update_count >= self.max_updates:
                 return
-            snapshot = self.text
+            snapshot = self._preview_text()
             if not snapshot or snapshot == self.last_sent_text:
                 return
             await self.platform._send_stream_text_event(
@@ -789,7 +816,7 @@ class _MatrixReplyStream:
                 not self.closed
                 and bool(self.event_id)
                 and self.update_count < self.max_updates
-                and self.text != (snapshot or self.last_sent_text)
+                and self._preview_text() != (snapshot or self.last_sent_text)
             ):
                 asyncio.get_running_loop().call_soon(self._schedule_flush)
 
@@ -819,7 +846,7 @@ class _MatrixReplyStream:
                 len(self.text.strip()),
             )
         text = completed_text or self.text.strip()
-        if self.chunk_count < 2 or not self.event_id or not text:
+        if not self._preview_text() or not self.event_id or not text:
             if self.event_id and not text:
                 with contextlib.suppress(Exception):
                     await self.platform._redact_stream_event(self.room_id, self.event_id)
@@ -1780,6 +1807,9 @@ class MatrixPlatform:
                     del plugin_obj
                     payload = dict(wait_payload) if isinstance(wait_payload, dict) else {}
                     wait_line = str(wait_text or payload.get("text") or "").strip()
+                    if func_name == "run_terminal_task":
+                        reply_stream.on_terminal_status(wait_line, payload)
+                        return
                     if not wait_line:
                         wait_line = "I'm working on that now."
                     await self._send_with_trust(room.room_id, wait_line)

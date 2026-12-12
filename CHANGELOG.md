@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-12 — Terminal progress in chat portals
+
+- Discord 1.0.13, Matrix 1.0.8, and Telegram 1.0.7 update a single live Terminal
+  status while a task runs and show the final reply when it finishes.
+- IRC 1.0.4 sends one Terminal start notice and then the final reply.
+
 ## 2026-11-19 — Meshtastic Core 0.3.6
 
 - Start an explicit 10-second discovery window when the user scans for radios;

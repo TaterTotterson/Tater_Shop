@@ -41,7 +41,7 @@ from verba_result import action_failure
 from verba_kernel import verba_display_name
 from hydra import run_hydra_turn, resolve_agent_limits
 from emoji_responder import emoji_responder
-__version__ = "1.0.12"
+__version__ = "1.0.13"
 
 
 load_dotenv()
@@ -897,6 +897,7 @@ class _DiscordReplyStream:
         self.max_updates = max(2, int(max_updates or 24))
         self.loop = asyncio.get_running_loop()
         self.text = ""
+        self.status_text = ""
         self.chunk_count = 0
         self.message = None
         self.last_sent_text = ""
@@ -905,6 +906,32 @@ class _DiscordReplyStream:
         self.closed = False
         self._start_task: Optional[asyncio.Task] = None
         self._flush_task: Optional[asyncio.Task] = None
+
+    def on_terminal_status(self, wait_text: str, payload: Dict[str, Any]) -> None:
+        phase = str(payload.get("phase") or "")
+        if self.closed or self.chunk_count >= 2 or phase in {
+            "spudex_completed", "spudex_answered", "spudex_blocked", "spudex_failed",
+        }:
+            return
+        if phase.startswith("spudex_"):
+            text = " ".join(wait_text.split())
+            if not text:
+                return
+            status = f"Terminal · {text}"
+        elif self.status_text:
+            return
+        else:
+            status = "Starting Terminal."
+        if status == self.status_text:
+            return
+        self.status_text = status
+        if self._start_task is None:
+            self._start_task = asyncio.create_task(self._start())
+        else:
+            self._schedule_flush()
+
+    def _preview_text(self) -> str:
+        return self.text if self.chunk_count >= 2 else self.status_text
 
     def on_chunk(self, chunk: str) -> None:
         text = str(chunk or "")
@@ -920,13 +947,13 @@ class _DiscordReplyStream:
             return
         self.text += text
         self.chunk_count += 1
-        if self.chunk_count == 2:
+        if self.chunk_count == 2 and self._start_task is None:
             self._start_task = asyncio.create_task(self._start())
-        elif self.chunk_count > 2:
+        elif self.chunk_count >= 2:
             self._schedule_flush()
 
     async def _start(self) -> None:
-        snapshot = self.text
+        snapshot = self._preview_text()
         try:
             self.message = await self.channel.send(
                 _discord_stream_preview(snapshot, self.max_length)
@@ -941,12 +968,12 @@ class _DiscordReplyStream:
             if (
                 not self.closed
                 and self.message is not None
-                and self.text != snapshot
+                and self._preview_text() != snapshot
             ):
                 asyncio.get_running_loop().call_soon(self._schedule_flush)
 
     def _schedule_flush(self) -> None:
-        if self.closed or self.chunk_count < 2 or self.update_count >= self.max_updates:
+        if self.closed or not self._preview_text() or self.update_count >= self.max_updates:
             return
         if self._flush_task is not None and not self._flush_task.done():
             return
@@ -967,7 +994,7 @@ class _DiscordReplyStream:
                 await asyncio.sleep(delay)
             if self.closed or self.update_count >= self.max_updates:
                 return
-            snapshot = self.text
+            snapshot = self._preview_text()
             if not snapshot or snapshot == self.last_sent_text:
                 return
             await self.message.edit(
@@ -987,7 +1014,7 @@ class _DiscordReplyStream:
                 not self.closed
                 and self.message is not None
                 and self.update_count < self.max_updates
-                and self.text != (snapshot or self.last_sent_text)
+                and self._preview_text() != (snapshot or self.last_sent_text)
             ):
                 asyncio.get_running_loop().call_soon(self._schedule_flush)
 
@@ -1040,7 +1067,7 @@ class _DiscordReplyStream:
                 len(self.text.strip()),
             )
         text = completed_text or self.text.strip()
-        if self.chunk_count < 2 or self.message is None or not text:
+        if not self._preview_text() or self.message is None or not text:
             if self.message is not None and not text:
                 with suppress(Exception):
                     await self.message.delete()
@@ -1723,6 +1750,9 @@ class discord_portal(commands.Bot):
                     del plugin_obj
                     payload = dict(wait_payload) if isinstance(wait_payload, dict) else {}
                     wait_line = str(wait_text or payload.get("text") or "").strip()
+                    if func_name == "run_terminal_task":
+                        reply_stream.on_terminal_status(wait_line, payload)
+                        return
                     if not wait_line:
                         wait_line = "I'm working on that now."
                     await self.save_message(

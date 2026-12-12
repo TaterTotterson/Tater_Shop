@@ -5,7 +5,7 @@
       "id": "discord",
       "name": "Discord",
       "module_key": "discord_portal",
-      "version": "1.0.12",
+      "version": "1.0.13",
       "min_tater_version": "59",
       "description": "Discord integration portal for Tater.",
       "settings_category": "Discord Settings",
@@ -13,7 +13,7 @@
       "autostart_key": "discord_portal_running",
       "tags": [],
       "entry": "portals/discord_portal.py",
-      "sha256": "1f47ec3845b0175b32c58cef64e4f1437784fa2d372211e440058a63b75a2164"
+      "sha256": "d0f85fe31415a01836191ef92916c4eeec6a0974b6ad1a0ed9d0044b8d95ded2"
     },
     {
       "id": "homekit",
@@ -33,7 +33,7 @@
       "id": "irc",
       "name": "IRC",
       "module_key": "irc_portal",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "min_tater_version": "59",
       "description": "IRC integration portal for Tater.",
       "settings_category": "IRC Settings",
@@ -41,13 +41,13 @@
       "autostart_key": "irc_portal_running",
       "tags": [],
       "entry": "portals/irc_portal.py",
-      "sha256": "b02191c36083fac84dfdcb81a8e41233cf7d421ec8d33a2b558e94eab4f5f8f3"
+      "sha256": "850199031453fd537da24032fa2f0cdb195d0c9242d6a6070206b70053616fa1"
     },
     {
       "id": "matrix",
       "name": "Matrix",
       "module_key": "matrix_portal",
-      "version": "1.0.7",
+      "version": "1.0.8",
       "min_tater_version": "59",
       "description": "Matrix integration portal for Tater.",
       "settings_category": "Matrix Settings",
@@ -55,7 +55,7 @@
       "autostart_key": "matrix_portal_running",
       "tags": [],
       "entry": "portals/matrix_portal.py",
-      "sha256": "7a3442c047a602e3d5cc1052e7a67920c63420b3229ab6449c4b6977e2358a2b"
+      "sha256": "2ebc4d15f2c72cfc2ce07846abf3aaf5ee3f40f5cd6d071b5674180908c08ee0"
     },
     {
       "id": "meshtastic",
@@ -97,7 +97,7 @@
       "id": "telegram",
       "name": "Telegram",
       "module_key": "telegram_portal",
-      "version": "1.0.6",
+      "version": "1.0.7",
       "min_tater_version": "59",
       "description": "Telegram integration portal for Tater.",
       "settings_category": "Telegram Settings",
@@ -105,7 +105,7 @@
       "autostart_key": "telegram_portal_running",
       "tags": [],
       "entry": "portals/telegram_portal.py",
-      "sha256": "8a3c4999698a2c9ab83f338c804fdce7bc2bbca89ea6c85adc24bc478e9b7ac7"
+      "sha256": "49727a5044bc18106e8b302215c95d95d663cc93577952614577c6e757a2143c"
     },
     {
       "id": "xbmc",

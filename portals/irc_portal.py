@@ -27,7 +27,7 @@ from admin_gate import (
 from verba_result import action_failure
 from verba_kernel import verba_supports_platform
 from hydra import run_hydra_turn, resolve_agent_limits
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 
 load_dotenv()
@@ -460,7 +460,15 @@ async def on_message(self, mask, event, target, data):
         origin = {k: v for k, v in origin.items() if v not in (None, "")}
         resolve_admin_status(platform="irc", origin=origin, redis_client=redis_client)
 
-        async def _wait_callback(func_name, plugin_obj):
+        terminal_started = False
+
+        async def _wait_callback(func_name, plugin_obj, wait_text="", wait_payload=None):
+            nonlocal terminal_started
+            if func_name == "run_terminal_task":
+                if not terminal_started:
+                    self.privmsg(target, f"{mask.nick}: Starting Terminal.")
+                    terminal_started = True
+                return
             if not plugin_obj:
                 return
             if not verba_supports_platform(plugin_obj, "irc"):

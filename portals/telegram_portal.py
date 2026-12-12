@@ -38,7 +38,7 @@ from admin_gate import (
 from verba_result import action_failure
 from hydra import run_hydra_turn, resolve_agent_limits
 from emoji_responder import emoji_responder
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 
 
 load_dotenv()
@@ -616,6 +616,7 @@ class _TelegramReplyStream:
         self.max_updates = max(2, int(max_updates or TELEGRAM_STREAM_MAX_UPDATES))
         self.loop = asyncio.get_running_loop()
         self.text = ""
+        self.status_text = ""
         self.chunk_count = 0
         self.mode = ""
         self.message_id = 0
@@ -641,6 +642,32 @@ class _TelegramReplyStream:
                 await asyncio.sleep(min(60.0, max(0.1, exc.retry_after)))
         return {}
 
+    def on_terminal_status(self, wait_text: str, payload: Dict[str, Any]) -> None:
+        phase = str(payload.get("phase") or "")
+        if self.closed or self.chunk_count >= 2 or phase in {
+            "spudex_completed", "spudex_answered", "spudex_blocked", "spudex_failed",
+        }:
+            return
+        if phase.startswith("spudex_"):
+            text = " ".join(wait_text.split())
+            if not text:
+                return
+            status = f"Terminal · {text}"
+        elif self.status_text:
+            return
+        else:
+            status = "Starting Terminal."
+        if status == self.status_text:
+            return
+        self.status_text = status
+        if self._start_task is None:
+            self._start_task = asyncio.create_task(self._start())
+        else:
+            self._schedule_flush()
+
+    def _preview_text(self) -> str:
+        return self.text if self.chunk_count >= 2 else self.status_text
+
     def on_chunk(self, chunk: str) -> None:
         text = str(chunk or "")
         if self.closed or not text:
@@ -655,13 +682,13 @@ class _TelegramReplyStream:
             return
         self.text += text
         self.chunk_count += 1
-        if self.chunk_count == 2:
+        if self.chunk_count == 2 and self._start_task is None:
             self._start_task = asyncio.create_task(self._start())
-        elif self.chunk_count > 2:
+        elif self.chunk_count >= 2:
             self._schedule_flush()
 
     async def _start(self) -> None:
-        snapshot = self.text
+        snapshot = self._preview_text()
         preview = _telegram_stream_preview(snapshot)
         if self.private_chat:
             try:
@@ -700,11 +727,11 @@ class _TelegramReplyStream:
             self.last_sent_text = snapshot
             self.last_update_at = time.monotonic()
             self.update_count = 1
-        if not self.closed and self.mode and self.text != snapshot:
+        if not self.closed and self.mode and self._preview_text() != snapshot:
             asyncio.get_running_loop().call_soon(self._schedule_flush)
 
     def _schedule_flush(self) -> None:
-        if self.closed or self.chunk_count < 2 or self.update_count >= self.max_updates:
+        if self.closed or not self._preview_text() or self.update_count >= self.max_updates:
             return
         if self._flush_task is not None and not self._flush_task.done():
             return
@@ -746,7 +773,7 @@ class _TelegramReplyStream:
                 await asyncio.sleep(delay)
             if self.closed or self.update_count >= self.max_updates:
                 return
-            snapshot = self.text
+            snapshot = self._preview_text()
             if not snapshot or snapshot == self.last_sent_text:
                 return
             await self._update_preview(snapshot)
@@ -764,7 +791,7 @@ class _TelegramReplyStream:
                 not self.closed
                 and bool(self.mode)
                 and self.update_count < self.max_updates
-                and self.text != (snapshot or self.last_sent_text)
+                and self._preview_text() != (snapshot or self.last_sent_text)
             ):
                 asyncio.get_running_loop().call_soon(self._schedule_flush)
 
@@ -826,7 +853,7 @@ class _TelegramReplyStream:
                 len(self.text.strip()),
             )
         text = completed_text or self.text.strip()
-        if self.chunk_count < 2 or not self.mode or not text:
+        if not self._preview_text() or not self.mode or not text:
             if self.mode == "edit" and self.message_id > 0 and not text:
                 with suppress(Exception):
                     await self._call(
@@ -1475,6 +1502,9 @@ class TelegramPlatform:
                 del plugin_obj
                 payload = dict(wait_payload) if isinstance(wait_payload, dict) else {}
                 wait_line = str(wait_text or payload.get("text") or "").strip()
+                if func_name == "run_terminal_task":
+                    reply_stream.on_terminal_status(wait_line, payload)
+                    return
                 if not wait_line:
                     wait_line = "I'm working on that now."
                 await self._send_text(chat_id, wait_line)
