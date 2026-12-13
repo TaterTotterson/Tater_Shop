@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-13 — Core workspace and reliability updates
+
+- **Environment Core 1.6.10.** Refreshed current weather, forecast days, station
+  labels, room readings, source settings, and reading history.
+- **Memory Core 1.1.7.** Added a focused memory workspace, fact review and expiration,
+  current and historical recall, and better commitment tracking. Clearing memory
+  lets future learning start with new messages.
+- **Personal Core 1.0.62.** Refreshed Agenda, Overview, Accounts, Notifications,
+  Settings, and Review & cleanup. Mail scans resume from saved progress, recent
+  mail can be recovered silently, private calendar names use safe labels, and
+  failed calendar reads preserve the last good snapshot. Old renewals and tasks
+  can be reviewed in the archive, and referenced updates can revise existing
+  reservations or subscriptions.
+- **Automation 1.6.7, Awareness 4.12.11, Reachy 1.2.9.** Use Tater's current Face ID
+  modules with compatibility for older installations.
+- **Music Core 3.6.7.** Uses Tater's current AirPlay module for playback controls
+  and retains compatibility with older installations.
+- **Weather Forecast 1.2.4.** Adds support for configured Weather Underground
+  stations for current local weather, including pressure, alongside WeatherAPI.com.
+
+Tater 3.0.21 includes the renderer for the full Environment, Memory, and Personal layouts.
+
 ## 2026-12-12 — Terminal progress in chat portals
 
 - Discord 1.0.13, Matrix 1.0.8, and Telegram 1.0.7 update a single live Terminal

@@ -49,11 +49,20 @@ _DEFAULT_LOCATION_ALIASES = {
 
 WEATHER_INTENT_SCHEMA_VERSION = 1
 _WEATHER_REQUEST_TYPES = {"current", "forecast"}
+_STATION_MEASUREMENTS = {
+    "general": ("temperature", "humidity", "wind_speed", "wind_gust", "precipitation_rate"),
+    "temperature": ("temperature",),
+    "humidity": ("humidity",),
+    "wind": ("wind_speed", "wind_gust"),
+    "rain": ("precipitation_rate",),
+    "pressure": ("pressure",),
+}
 _WEATHER_MEASUREMENTS = {
     "general",
     "condition",
     "temperature",
     "humidity",
+    "pressure",
     "wind",
     "rain",
     "snow",
@@ -101,11 +110,11 @@ def fetch_weatherapi_forecast(*args, **kwargs):
 
 class WeatherForecastPlugin(ToolVerba):
     """
-    Weather Forecast (WeatherAPI.com)
+    Weather Forecast
 
     Tool-call schema (explicit):
       - LLM passes structured arguments (location/days/date/hours/units).
-      - Plugin calls WeatherAPI directly with those explicit args.
+      - Plugin chooses a configured weather source based on the request.
       - Then it calls the LLM again to answer ONLY what the user asked,
         using a compact facts block (prevents data dumps).
 
@@ -117,19 +126,21 @@ class WeatherForecastPlugin(ToolVerba):
 
     name = "weather_forecast"
     verba_name = "Weather Forecast"
-    version = "1.2.3"
+    version = "1.2.4"
     min_tater_version = "59"
     routing_keywords = [
         "weatherapi",
         "weather api",
+        "weather underground",
+        "wunderground",
         "weather forecast",
         "forecast",
         "weather alerts",
         "air quality forecast",
         "pollen forecast",
     ]
-    description = "Get current weather conditions and forecasts from WeatherAPI.com for the configured home location or any named place."
-    verba_dec = "Get WeatherAPI.com conditions and forecasts for the configured home location or any named geographic place."
+    description = "Get current weather conditions and forecasts for the configured home location or any named geographic place. Supports Weather Underground station readings at home."
+    verba_dec = "Get local Weather Underground station readings and WeatherAPI.com conditions and forecasts for home or any named geographic place."
     when_to_use = "Use for current or future weather at home, outside, here, or near me, and for weather in a named city or geographic place. Handles conditions, temperature, rain, snow, wind, humidity, hourly and daily forecasts, alerts, air quality, UV, and pollen. Every request is interpreted by AI with no regex fallback."
     common_needs = ["weather request (e.g., current, tonight, tomorrow, multi-day)"]
     missing_info_prompts = [
@@ -197,7 +208,7 @@ class WeatherForecastPlugin(ToolVerba):
             )
             return action_failure(
                 code="weather_config_missing",
-                message="WeatherAPI configuration is incomplete.",
+                message=msg,
                 diagnosis=diagnosis,
                 needs=needs,
                 say_hint="Explain that weather settings are missing and ask for the API key and default location.",
@@ -394,10 +405,11 @@ class WeatherForecastPlugin(ToolVerba):
             "Words such as home, here, outside, outdoors, local, near me, my location, and where I am always mean location_scope=local_outdoor "
             "and location=null. A room, named local area, or sensor means location_scope=local_area. Preserve explicit arguments unless they conflict with those rules. "
             "Return exactly these keys: request_type, measurement, location_scope, location, area, sensor, provider, date, day, days, hours, units, temperature_focus. "
-            "request_type is current or forecast. measurement is general, condition, temperature, humidity, wind, rain, snow, "
+            "request_type is current or forecast. measurement is general, condition, temperature, humidity, pressure, wind, rain, snow, "
             "air_quality, pollen, or alerts. location_scope is local_outdoor, local_area, or named_place. location is a string only for named_place. "
             "date is YYYY-MM-DD or null. Resolve relative dates using today. day is current, today, tonight, tomorrow, weekend, or null. "
             "days is an integer from 1 to 14. hours is an integer from 0 to 48. units is us, metric, or null. "
+            "A general question about the weather now uses measurement=general. Use condition for a specific sky-condition question. "
             "temperature_focus is current, high, low, both, or null. Use forecast for future times, highs, lows, tonight, tomorrow, or later. "
             "Output JSON only."
         )
@@ -420,7 +432,7 @@ class WeatherForecastPlugin(ToolVerba):
                     "type": "object",
                     "properties": {
                         "request_type": {"type": "string", "enum": ["current", "forecast"]},
-                        "measurement": {"type": "string", "enum": ["general", "condition", "temperature", "humidity", "wind", "rain", "snow", "air_quality", "pollen", "alerts"]},
+                        "measurement": {"type": "string", "enum": ["general", "condition", "temperature", "humidity", "pressure", "wind", "rain", "snow", "air_quality", "pollen", "alerts"]},
                         "location_scope": {"type": "string", "enum": ["local_outdoor", "local_area", "named_place"]},
                         "location": {"type": ["string", "null"]},
                         "area": {"type": ["string", "null"]},
@@ -522,12 +534,13 @@ class WeatherForecastPlugin(ToolVerba):
             "location": location or None,
             "area": str(raw.get("area") or "").strip() or None,
             "sensor": str(raw.get("sensor") or "").strip() or None,
-            "provider": str(raw.get("provider") or "").strip() or None,
+            "provider": str(args.get("provider") or raw.get("provider") or "").strip() or None,
             "date": date_text,
             "day": day_hint,
             "days": days,
             "hours": hours,
             "units": units or str(settings.get("DEFAULT_UNITS") or "us").lower(),
+            "requested_units": units,
             "temperature_focus": temperature_focus,
         }
 
@@ -571,6 +584,10 @@ class WeatherForecastPlugin(ToolVerba):
             f"Current: {cond}, {temp}{temp_unit} (feels {feels}{temp_unit}), wind {wind} {wind_unit}, "
             f"humidity {humidity}%, UV {uv}."
         )
+
+        pressure = cur.get("pressure_in") if units == "us" else cur.get("pressure_mb")
+        if pressure is not None:
+            facts.append(f"Current pressure: {pressure} {'inHg' if units == 'us' else 'hPa'}.")
 
         # AQI (compact)
         aq = self._safe_get(cur, "air_quality", default=None)
@@ -848,8 +865,10 @@ class WeatherForecastPlugin(ToolVerba):
     async def _get_weather_text(self, args: Dict[str, Any], llm_client) -> str:
         settings = self._get_settings()
         api_key = settings["WEATHERAPI_KEY"]
-        if not api_key:
-            return "Weather is not configured. Please set your WeatherAPI.com API key in Settings > Integrations > WeatherAPI.com."
+        station = integration_store_module.integration_module("wunderground")
+        station_ready = station is not None and station.integration_status().get("configured")
+        if not api_key and not station_ready:
+            return "Weather is not configured. Set up Weather Underground for local station readings or WeatherAPI.com for forecasts and named places in Settings > Integrations."
 
         args = args or {}
         request_text = (args.get("request") or "").strip()
@@ -862,6 +881,41 @@ class WeatherForecastPlugin(ToolVerba):
             )
         except WeatherIntentError as exc:
             return f"Weather request interpretation failed: {exc}"
+
+        # Station observations apply only to current measurements at home.
+        provider = "".join(character for character in (intent.get("provider") or "").casefold() if character.isalnum())
+        station_requested = provider in {"weatherunderground", "wunderground"}
+        measurements = _STATION_MEASUREMENTS.get(intent["measurement"], ())
+        if (
+            station_ready
+            and (not provider or station_requested)
+            and measurements
+            and intent["location_scope"] == "local_outdoor"
+            and intent["request_type"] == "current"
+            and intent["day"] in (None, "current", "today")
+            and not intent["date"]
+        ):
+            try:
+                observation = await asyncio.to_thread(station.fetch_current_observation, units=intent["requested_units"])
+            except station.WeatherUndergroundError as exc:
+                if station_requested or not api_key:
+                    return f"Weather failed. {exc}"
+            else:
+                readings = observation["readings"]
+                values = [
+                    f"{readings[key]['label']} {readings[key]['value']} {readings[key]['unit']}"
+                    for key in measurements
+                    if key in readings
+                ]
+                if values:
+                    if "wind_speed" in measurements and "wind_speed" in readings and "wind_gust" not in readings:
+                        values.append("wind gust unavailable")
+                    return f"At station {observation['station_id']}, {', '.join(values)}. {observation['attribution']}"
+                if station_requested or not api_key:
+                    return "No weather data returned for that measurement at the configured Weather Underground station."
+
+        if not api_key:
+            return "WeatherAPI.com is not configured. Set it up in Settings > Integrations for forecasts, named places, and weather the station cannot report."
 
         location = self._normalize_location_value(intent.get("location"))
         used_default_location = intent.get("location_scope") == "local_outdoor"

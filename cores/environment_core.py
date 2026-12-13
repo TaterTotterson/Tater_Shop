@@ -16,7 +16,7 @@ from urllib.parse import quote
 from helpers import extract_json, llm_structured_chat, redis_client
 from tateros import integration_store as integration_store_module
 
-__version__ = "1.6.9"
+__version__ = "1.6.10"
 MIN_TATER_VERSION = "59"
 CORE_DESCRIPTION = "AI-interpreted weather orchestration across local sensors, configured providers, forecasts, and named-place lookups."
 TAGS = ["environment", "weather", "sensors", "telemetry"]
@@ -53,13 +53,12 @@ CORE_WORKSPACE = {
         "weather_now": {"layout": "weather", "label": "Current conditions", "icon": "weather", "context_label": "Weather sources"},
         "weather_details": {"layout": "stack", "label": "All readings", "icon": "weather"},
         "forecast": {"layout": "stack", "label": "Forecast", "icon": "weather"},
-        "trends": {"layout": "sources", "label": "Reading history", "icon": "chart", "unit": "charts", "context_label": "Trend"},
-        "active_sources": {"layout": "sources", "label": "Environment sources", "icon": "weather", "unit": "sources", "context_label": "Source details"},
+        "trends": {"layout": "sources", "label": "Reading history", "icon": "chart", "unit": "charts", "context_label": "Trend", "compact_list": True, "search_placeholder": "Find a reading…"},
+        "active_sources": {"layout": "sources", "label": "Environment sources", "icon": "weather", "unit": "sources", "context_label": "Source details", "compact_list": True, "search_placeholder": "Find a source…"},
         "source_discovery": {"layout": "stack", "label": "Discovery & status", "icon": "weather"},
     },
     "preview_fields": [],
     "edit_label": "Edit source",
-    "editor": "flow",
 }
 CORE_WEBUI_TAB["workspace"] = CORE_WORKSPACE
 
@@ -3512,9 +3511,17 @@ def _weatherapi_forecast_days(snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
     return days
 
 
+def _current_condition_label(artwork: Dict[str, Any], live: Dict[str, Any], default: str = "") -> str:
+    for snapshot in (artwork, live):
+        label = _reading_display(snapshot, "weather_api_condition", _category_display(snapshot, "condition", ""))
+        if label and label != "-":
+            return label
+    return default
+
+
 def _weather_current_card_data_uri(condition_snapshot: Dict[str, Any], *, live_snapshot: Optional[Dict[str, Any]] = None, units: str) -> str:
     live = live_snapshot if isinstance(live_snapshot, dict) and live_snapshot else condition_snapshot
-    condition = _reading_display(condition_snapshot, "weather_api_condition", "Current Conditions")
+    condition = _current_condition_label(condition_snapshot, live, "Current conditions")
     theme = _weather_condition_theme(condition)
     temp = _reading_display(live, "tempf", _reading_display(live, "tempc", _category_display(live, "temperature")))
     feels = _reading_display(live, "feelslikef", _reading_display(condition_snapshot, "weather_api_feelslike"))
@@ -4283,7 +4290,7 @@ def _environment_manager_ui(
             "id": "overview:current_conditions",
             "group": "overview",
             "title": "Tater Weather Now",
-            "subtitle": _reading_display(current_condition_snapshot, "weather_api_condition", "Live weather"),
+            "subtitle": _current_condition_label(current_condition_snapshot, live_station_snapshot, "Station readings"),
             **({"detail": "Data provided by Weather Underground."}
                if _clean_key(live_station_snapshot.get("provider")) == "wunderground" else {}),
             "sections": current_condition_sections,
@@ -4294,7 +4301,7 @@ def _environment_manager_ui(
     forecast_visual_card = {
             "id": f"forecast:{forecast_provider}:cards",
             "group": "forecast",
-            "title": "Tater Forecast Patch",
+            "title": "Forecast artwork",
         "subtitle": _provider_label(forecast_provider),
         "sections": [
             {
@@ -4507,11 +4514,11 @@ def _environment_manager_ui(
             "fields": [{
                 "key": "weatherapi_daily_forecast", "label": "Next few days", "type": "table", "read_only": True,
                 "columns": [
-                    {"key": "date", "label": "Date"}, {"key": "condition", "label": "Condition"},
+                    {"key": "day", "label": "Day"}, {"key": "condition", "label": "Condition"},
                     {"key": "high", "label": "High"}, {"key": "low", "label": "Low"},
                     {"key": "precip_chance" if forecast_provider == "wunderground" else "rain", "label": "Precipitation chance" if forecast_provider == "wunderground" else "Rain"},
                 ],
-                "rows": daily_forecast[:3],
+                "rows": [{**row, "day": _weather_day_label(row.get("date"))} for row in daily_forecast[:3]],
             }],
         },
         {
@@ -4559,9 +4566,12 @@ def _environment_manager_ui(
                     "fields": [
                         {
                             "key": "weatherapi_daily_forecast",
-                            "label": "Daily Forecast",
+                            "label": "Daily forecast",
+                            "hide_label": True,
                             "type": "table",
+                            "presentation": "weather_days",
                             "columns": [
+                                {"key": "day", "label": "Day"},
                                 {"key": "date", "label": "Date"},
                                 {"key": "condition", "label": "Condition"},
                                 {"key": "high", "label": "High"},
@@ -4575,7 +4585,7 @@ def _environment_manager_ui(
                                 {"key": "sunrise", "label": "Sunrise"},
                                 {"key": "sunset", "label": "Sunset"},
                             ],
-                            "rows": daily_forecast,
+                            "rows": [{**row, "day": _weather_day_label(row.get("date"))} for row in daily_forecast],
                             "read_only": True,
                         }
                     ],
@@ -4812,8 +4822,7 @@ def _environment_manager_ui(
     return {
         "kind": "settings_manager",
         "title": "Environment",
-        "stats_refresh_button": True,
-        "stats_refresh_label": "Refresh",
+        "workspace": CORE_WORKSPACE,
         "empty_message": "Tater is waiting for the first environment reading.",
         "manager_tabs": [
             {"key": "overview", "label": "Overview", "source": "grouped_items", "groups": [
@@ -4865,8 +4874,9 @@ def get_htmlui_tab_data(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
     sample = _source_sample_time(live)
     status, _tone = _source_freshness(sample, settings["stale_after_minutes"])
     source_label = _text(live.get("model")) if _text(live.get("source_id")).startswith("display:") else _provider_label(live.get("provider"))
+    condition = _current_condition_label(artwork, live, "Station readings" if live.get("readings") else "")
     stats = [
-        {"label": "Condition", "value": _reading_display(artwork, "weather_api_condition", _category_display(artwork, "condition", ""))},
+        {"label": "Condition", "value": condition},
         {"label": "Last Sample", "value": _age_label(sample) if sample else ""},
         {"label": "Outdoor Temp", "value": _reading_display(live, "tempf", _category_display(live, "temperature"))},
         {"label": "Humidity", "value": _reading_display(live, "humidity", _category_display(live, "humidity"))},

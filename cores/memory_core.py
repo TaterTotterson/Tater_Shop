@@ -412,6 +412,17 @@ def _coerce_retired_facts(raw: Any) -> List[Dict[str, Any]]:
     return out[-100:]
 
 
+def _memory_forgotten_keys(raw: Any) -> Dict[str, float]:
+    if not isinstance(raw, dict):
+        return {}
+    entries = [
+        (normalize_fact_key(key), _safe_float(value, 0.0))
+        for key, value in raw.items()
+    ]
+    entries = [(key, when) for key, when in entries if key and when > 0]
+    return dict(sorted(entries, key=lambda entry: entry[1])[-100:])
+
+
 def empty_memory_doc(*, now: Optional[float] = None) -> Dict[str, Any]:
     ts = float(now if now is not None else time.time())
     return {
@@ -448,7 +459,7 @@ def parse_memory_doc(raw: Any, *, now: Optional[float] = None) -> Dict[str, Any]
                 continue
             value = _json_safe(raw_fact.get("value"))
             confidence = _coerce_confidence(raw_fact.get("confidence"))
-            # Platform memory facts are durable; TTL is intentionally disabled.
+            expiry = _temporary_fact_expiry(raw_fact) if fact_key != "user_wants_you_to_remember" else 0.0
             ttl_sec = 0
             evidence = _coerce_evidence(raw_fact.get("evidence"))
             updated_at = _safe_float(raw_fact.get("updated_at"), default=0.0)
@@ -462,7 +473,8 @@ def parse_memory_doc(raw: Any, *, now: Optional[float] = None) -> Dict[str, Any]
                 "updated_at": updated_at,
                 "valid_from": valid_from,
                 "last_confirmed_at": last_confirmed_at,
-                "expires_at": None,
+                "expires_at": expiry or None,
+                **({"retention": "temporary"} if expiry else {}),
             }
 
     return {
@@ -470,12 +482,20 @@ def parse_memory_doc(raw: Any, *, now: Optional[float] = None) -> Dict[str, Any]
         "last_updated": _safe_float(parsed.get("last_updated"), default=ts_now),
         "facts": facts_map,
         "retired_facts": _coerce_retired_facts(parsed.get("retired_facts")),
+        "forgotten_keys": _memory_forgotten_keys(parsed.get("forgotten_keys")),
     }
 
 
+def _temporary_fact_expiry(fact: Dict[str, Any]) -> float:
+    if fact.get("retention") != "temporary":
+        return 0.0
+    expires_at = _safe_float(fact.get("expires_at"), default=0.0)
+    return expires_at if 0 < expires_at < 253_402_300_800 else 0.0
+
+
 def fact_is_expired(fact: Dict[str, Any], *, now: Optional[float] = None) -> bool:
-    # Expiration is disabled for platform memory.
-    return False
+    expires_at = _temporary_fact_expiry(fact)
+    return bool(expires_at and expires_at <= (time.time() if now is None else now))
 
 
 def prune_expired_facts(doc: Dict[str, Any], *, now: Optional[float] = None) -> bool:
@@ -526,8 +546,9 @@ def merge_observation(
     if confidence < float(min_confidence):
         return False
 
-    # Expiration is disabled for platform memory.
-    ttl_sec = 0
+    expiry = _temporary_fact_expiry(observation) if fact_key != "user_wants_you_to_remember" else 0.0
+    if expiry and expiry <= ts_now:
+        return False
     evidence = _coerce_evidence(
         observation.get("evidence")
         or observation.get("evidence_message_ids")
@@ -545,11 +566,12 @@ def merge_observation(
         "value": value,
         "confidence": confidence,
         "evidence": evidence,
-        "ttl_sec": ttl_sec,
+        "ttl_sec": 0,
         "updated_at": ts_now,
         "valid_from": ts_now,
         "last_confirmed_at": ts_now,
-        "expires_at": (ts_now + ttl_sec) if ttl_sec > 0 else None,
+        "expires_at": expiry or None,
+        **({"retention": "temporary"} if expiry else {}),
     }
 
     existing = facts.get(fact_key)
@@ -571,17 +593,21 @@ def merge_observation(
         if not isinstance(retired, list):
             retired = []
             doc["retired_facts"] = retired
-        retired.append(
-            {
-                "key": fact_key,
-                "value": _json_safe(existing.get("value")),
-                "confidence": existing_conf,
-                "evidence": _coerce_evidence(existing.get("evidence")),
-                "valid_from": _safe_float(existing.get("valid_from"), default=_safe_float(existing.get("updated_at"), ts_now)),
-                "valid_to": ts_now,
-                "reason": "corrected" if explicit_correction else "superseded",
-            }
-        )
+        if not _temporary_fact_expiry(existing):
+            retired.append(
+                {
+                    "key": fact_key,
+                    "value": _json_safe(existing.get("value")),
+                    "confidence": existing_conf,
+                    "evidence": _coerce_evidence(existing.get("evidence")),
+                    "valid_from": _safe_float(existing.get("valid_from"), default=_safe_float(existing.get("updated_at"), ts_now)),
+                    "valid_to": ts_now,
+                    "reason": "corrected" if explicit_correction else "superseded",
+                }
+            )
+        elif not expiry and fact_key != "user_wants_you_to_remember":
+            # Correcting a temporary detail keeps its deadline.
+            new_fact.update(retention="temporary", expires_at=_temporary_fact_expiry(existing))
         doc["retired_facts"] = _coerce_retired_facts(retired)
         facts[fact_key] = new_fact
         doc["last_updated"] = ts_now
@@ -595,18 +621,18 @@ def merge_observation(
     if added:
         merged_conf = min(0.99, max(merged_conf, existing_conf + min(0.12, 0.03 * len(added))))
 
-    existing_ttl = 0
-    merged_ttl = 0
+    expiry = expiry or _temporary_fact_expiry(existing)
     merged_updated_at = ts_now if (confidence >= existing_conf or bool(added)) else _safe_float(existing.get("updated_at"), default=ts_now)
     merged_fact = {
         "value": value,
         "confidence": merged_conf,
         "evidence": merged_evidence,
-        "ttl_sec": merged_ttl,
+        "ttl_sec": 0,
         "updated_at": merged_updated_at,
         "valid_from": _safe_float(existing.get("valid_from"), default=_safe_float(existing.get("updated_at"), ts_now)),
         "last_confirmed_at": ts_now if (confidence >= existing_conf or bool(added)) else _safe_float(existing.get("last_confirmed_at"), default=merged_updated_at),
-        "expires_at": (merged_updated_at + merged_ttl) if merged_ttl > 0 else None,
+        "expires_at": expiry or None,
+        **({"retention": "temporary"} if expiry else {}),
     }
 
     if _value_fingerprint(existing) == _value_fingerprint(merged_fact):
@@ -631,17 +657,31 @@ def merge_doc_facts(
         return 0
 
     changed = 0
+    target_facts = target_doc.get("facts") or {}
+    retired_after = dict(target_doc.get("forgotten_keys") or {})
+    for row in target_doc.get("retired_facts") or []:
+        if isinstance(row, dict) and row.get("reason") in {"archived", "ended"}:
+            key = row.get("key")
+            retired_after[key] = max(retired_after.get(key, 0.0), _safe_float(row.get("valid_to"), 0.0))
     for fact_key, fact in source_facts.items():
         if not isinstance(fact, dict):
             continue
-        if "value" not in fact:
+        if "value" not in fact or fact_is_expired(fact, now=ts_now):
             continue
+        confirmed = _safe_float(fact.get("last_confirmed_at"), _safe_float(fact.get("updated_at"), 0.0))
+        if fact_key in retired_after and confirmed <= retired_after[fact_key]:
+            continue
+        current = target_facts.get(fact_key)
+        if isinstance(current, dict) and not fact_is_expired(current, now=ts_now):
+            if confirmed <= _safe_float(current.get("last_confirmed_at"), _safe_float(current.get("updated_at"), 0.0)):
+                continue
         observation = {
             "candidate_key": fact_key,
             "value": fact.get("value"),
             "confidence": _coerce_confidence(fact.get("confidence")),
             "evidence": _coerce_evidence(fact.get("evidence")),
-            "ttl_sec": 0,
+            "retention": fact.get("retention"),
+            "expires_at": fact.get("expires_at"),
         }
         if merge_observation(
             target_doc,
@@ -649,13 +689,19 @@ def merge_doc_facts(
             min_confidence=float(min_confidence),
             default_ttl_sec=0,
             allow_new_keys=True,
-            now=ts_now,
+            now=confirmed,
         ):
             changed += 1
+            merged = target_doc["facts"][fact_key]
+            if not isinstance(current, dict):
+                merged["valid_from"] = _safe_float(fact.get("valid_from"), confirmed)
+            target_doc["last_updated"] = ts_now
     return changed
 
 
-def load_doc(redis_client: Any, key: str, *, now: Optional[float] = None) -> Dict[str, Any]:
+def load_doc(
+    redis_client: Any, key: str, *, now: Optional[float] = None, include_expired: bool = False,
+) -> Dict[str, Any]:
     ts_now = float(now if now is not None else time.time())
     raw = None
     try:
@@ -663,8 +709,10 @@ def load_doc(redis_client: Any, key: str, *, now: Optional[float] = None) -> Dic
     except Exception:
         raw = None
     doc = parse_memory_doc(raw, now=ts_now)
-    if prune_expired_facts(doc, now=ts_now):
-        save_doc(redis_client, key, doc, now=ts_now)
+    if not include_expired:
+        last_updated = doc["last_updated"]
+        prune_expired_facts(doc, now=ts_now)
+        doc["last_updated"] = last_updated
     return doc
 
 
@@ -681,10 +729,13 @@ def forget_fact_keys(doc: Dict[str, Any], keys: List[str]) -> int:
         doc["facts"] = facts
 
     deleted = 0
+    forgotten = dict(doc.get("forgotten_keys") or {})
+    now = time.time()
     for raw_key in keys:
         fact_key = normalize_fact_key(raw_key)
         if not fact_key:
             continue
+        before_deleted = deleted
         if fact_key in facts:
             facts.pop(fact_key, None)
             deleted += 1
@@ -696,8 +747,11 @@ def forget_fact_keys(doc: Dict[str, Any], keys: List[str]) -> int:
                 if not isinstance(item, dict) or normalize_fact_key(item.get("key")) != fact_key
             ]
             deleted += before_retired - len(doc["retired_facts"])
+        if deleted > before_deleted:
+            forgotten[fact_key] = now
     if deleted > 0:
-        doc["last_updated"] = time.time()
+        doc["forgotten_keys"] = _memory_forgotten_keys(forgotten)
+        doc["last_updated"] = now
     return deleted
 
 
@@ -720,6 +774,10 @@ def retire_fact_keys(
         fact_key = normalize_fact_key(raw_key)
         fact = facts.get(fact_key) if fact_key else None
         if not fact_key or not isinstance(fact, dict):
+            continue
+        if _temporary_fact_expiry(fact):
+            facts.pop(fact_key)
+            count += 1
             continue
         retired.append(
             {
@@ -766,6 +824,7 @@ def summarize_doc(
                 "confidence": confidence,
                 "evidence": _coerce_evidence(fact.get("evidence")),
                 "ttl_sec": _coerce_ttl(fact.get("ttl_sec"), 0),
+                "expires_at": _temporary_fact_expiry(fact) or None,
                 "updated_at": _safe_float(fact.get("updated_at"), default=0.0),
                 "valid_from": _safe_float(fact.get("valid_from"), default=_safe_float(fact.get("updated_at"), 0.0)),
                 "last_confirmed_at": _safe_float(fact.get("last_confirmed_at"), default=_safe_float(fact.get("updated_at"), 0.0)),
@@ -800,6 +859,8 @@ cursor_key = _memory_store_module["cursor_key"]
 forget_memory_core_fact_keys = _memory_store_module["forget_fact_keys"]
 forget_fact_keys = _memory_store_module["forget_fact_keys"]
 retire_fact_keys = _memory_store_module["retire_fact_keys"]
+prune_expired_facts = _memory_store_module["prune_expired_facts"]
+_temporary_fact_expiry = _memory_store_module["_temporary_fact_expiry"]
 load_doc = _memory_store_module["load_doc"]
 load_memory_doc = _memory_store_module["load_doc"]
 load_memory_core_doc = _memory_store_module["load_doc"]
@@ -856,7 +917,7 @@ if not callable(_coerce_evidence):
                 continue
             out.append(text)
         return out[:12]
-__version__ = "1.1.5"
+__version__ = "1.1.7"
 CORE_DESCRIPTION = "Continuous semantic and episodic memory with profile cards, temporal corrections, on-demand recall, and bounded background extraction."
 
 
@@ -1002,59 +1063,27 @@ CORE_WEBUI_TAB = {
 }
 
 # Optional presentation metadata for Tater’s shared core workspace renderer.
-CORE_WORKSPACE = {'schema': 1,
- 'icon': 'brain',
- 'description': 'Browse, correct, and manage what Tater remembers.',
- 'default_tab': 'knows',
- 'primary_tab': 'tools',
- 'views': {'overview': 'overview',
-           'data': 'list',
-           'people': 'list',
-           'knows': 'list',
-           'manage': 'list'},
- 'field_groups': [{'label': 'Memory',
-                   'terms': ['fact',
-                             'memory',
-                             'person',
-                             'user',
-                             'room',
-                             'alias',
-                             'name',
-                             'category']},
-                  {'label': 'Recall',
-                   'terms': ['recall', 'query', 'search', 'limit', 'history', 'changed']},
-                  {'label': 'Backup & privacy',
-                   'terms': ['backup',
-                             'restore',
-                             'import',
-                             'export',
-                             'wipe',
-                             'delete',
-                             'privacy',
-                             'confirm']}],
- 'screens': {'knows': {'layout': 'memories',
-                       'label': 'What Tater knows',
-                       'icon': 'brain',
-                       'unit': 'records',
-                       'context_label': 'Remembered context'},
-             'overview': {'layout': 'insights',
-                          'label': 'Memory insights',
-                          'icon': 'brain',
-                          'context_label': 'Memory context'},
-             'data': {'layout': 'memories',
-                      'label': 'Memory data',
-                      'icon': 'brain',
-                      'unit': 'records'},
-             'people': {'layout': 'people',
-                        'label': 'People & linked memories',
-                        'icon': 'people',
-                        'unit': 'people'},
-             'manage': {'layout': 'memories',
-                        'label': 'Manage memory',
-                        'icon': 'brain',
-                        'unit': 'records'}},
- 'preview_fields': ['person_id', 'alias_label', 'preview_text', 'edit_value'],
- 'edit_label': 'Edit memory'}
+CORE_WORKSPACE = {
+    "schema": 1,
+    "icon": "brain",
+    "description": "See what Tater remembers about people and rooms.",
+    "default_tab": "knows",
+    "primary_tab": "",
+    "screens": {
+        "all_memories": {"layout": "memories", "label": "Saved memories", "icon": "brain", "unit": "records", "context_label": "Memory record", "compact_list": True, "search_placeholder": "Find a person or room…"},
+        "person_memories": {"layout": "memories", "label": "People", "icon": "users", "unit": "records", "context_label": "Person memory", "compact_list": True, "search_placeholder": "Find a person…"},
+        "room_memories": {"layout": "memories", "label": "Rooms", "icon": "home", "unit": "records", "context_label": "Room memory", "compact_list": True, "search_placeholder": "Find a room…"},
+        "overview": {"layout": "stack", "label": "Memory overview", "icon": "brain"},
+        "needs_review": {"layout": "memories", "label": "Needs review", "icon": "clock", "unit": "records",
+                         "compact_list": True, "inline_editor": True},
+        "commitments": {"layout": "memories", "label": "Commitments", "icon": "check", "unit": "records",
+                         "compact_list": True, "inline_editor": True},
+        "people": {"layout": "people", "label": "Portal identities", "icon": "users", "unit": "identities", "context_label": "People link", "compact_list": True, "inline_editor": True,
+                   "search_placeholder": "Find a portal identity…"},
+    },
+    "preview_fields": [],
+    "edit_label": "Edit memory",
+}
 CORE_WEBUI_TAB["workspace"] = CORE_WORKSPACE
 
 _SUPPORTED_PLATFORMS = (
@@ -1474,6 +1503,15 @@ def _scrub_non_schema_room_facts(doc: Dict[str, Any], *, now: Optional[float] = 
 _MEMORY_AUX_SCHEMA_VERSION = 1
 _EPISODE_KINDS = {"decision", "outcome", "milestone", "project", "commitment", "experience"}
 _EPISODE_STATUSES = {"open", "resolved", "completed", "cancelled", "historical"}
+_CLOSED_EPISODE_STATUSES = {"resolved", "completed", "cancelled"}
+_MEMORY_REVIEW_DAYS = 90
+_CHANGEABLE_MEMORY_KEYS = {
+    "age", "occupation", "education", "daily_routine", "short_term_goals",
+    "active_goals", "shared_projects", "recurring_tasks", "shared_tools",
+    "address", "employer", "job_title", "current_location", "current_project",
+    "current_projects", "meeting_time", "preferred_meeting_time", "release_branch",
+    "build_server_name",
+}
 _PROFILE_CARD_PRIORITY = (
     "communication_style",
     "response_style",
@@ -1594,7 +1632,7 @@ def _memory_normalize_episode(raw: Dict[str, Any], *, now_ts: Optional[float] = 
         "salience": _as_float(raw.get("salience"), 0.0, min_value=0.0, max_value=1.0),
         "occurred_at": occurred_at,
         "created_at": _as_float(raw.get("created_at"), ts_now, min_value=0.0),
-        "updated_at": _as_float(raw.get("updated_at"), ts_now, min_value=0.0),
+        "updated_at": _as_float(raw.get("updated_at"), occurred_at, min_value=0.0),
         "evidence": evidence,
     }
 
@@ -1628,13 +1666,17 @@ def _memory_store_episodes(
     changed = 0
     for raw in episodes:
         episode = _memory_normalize_episode(raw, now_ts=ts_now)
-        if not episode or float(episode.get("salience") or 0.0) < float(min_salience):
+        if not episode:
             continue
-        match: Optional[Dict[str, Any]] = None
-        for candidate in stored:
-            if candidate.get("id") == episode.get("id") or _memory_episode_similarity(candidate, episode) >= 0.84:
-                match = candidate
-                break
+        match = next((candidate for candidate in stored if candidate["id"] == episode["id"]), None)
+        is_completion = match is not None and episode["status"] in _CLOSED_EPISODE_STATUSES
+        if not is_completion and float(episode.get("salience") or 0.0) < float(min_salience):
+            continue
+        if match is None:
+            match = next(
+                (candidate for candidate in stored if _memory_episode_similarity(candidate, episode) >= 0.84),
+                None,
+            )
         if match is None:
             stored.append(episode)
             changed += 1
@@ -1646,10 +1688,14 @@ def _memory_store_episodes(
         match["salience"] = max(float(match.get("salience") or 0.0), float(episode.get("salience") or 0.0))
         if episode.get("outcome"):
             match["outcome"] = episode.get("outcome")
-        if episode.get("status") != "historical" or match.get("status") == "historical":
-            match["status"] = episode.get("status")
-        match["updated_at"] = ts_now
+        next_status = episode["status"]
+        current_status = match["status"]
+        if current_status not in _CLOSED_EPISODE_STATUSES and (
+            next_status != "historical" or current_status == "historical"
+        ):
+            match["status"] = next_status
         if json.dumps(match, ensure_ascii=False, sort_keys=True) != before:
+            match["updated_at"] = ts_now
             changed += 1
     if not changed:
         return 0
@@ -1690,6 +1736,24 @@ def _memory_delete_episodes(redis_obj: Any, owner_doc_key: str, episode_ids: Lis
     return deleted
 
 
+def _memory_complete_episodes(redis_obj: Any, owner_doc_key: str, episode_ids: set[str]) -> int:
+    now = time.time()
+    episodes = _memory_load_episodes(redis_obj, owner_doc_key)
+    matches = [
+        item for item in _memory_open_loops(episodes, max_items=len(episodes))
+        if item["id"] in episode_ids
+    ]
+    for item in matches:
+        item.update(status="completed", updated_at=now)
+    if matches:
+        _memory_save_json(
+            redis_obj,
+            _memory_aux_key("episodes", owner_doc_key),
+            {"schema_version": _MEMORY_AUX_SCHEMA_VERSION, "owner_doc_key": owner_doc_key, "updated_at": now, "episodes": episodes},
+        )
+    return len(matches)
+
+
 def _memory_open_loops(episodes: List[Dict[str, Any]], *, max_items: int = 5) -> List[Dict[str, Any]]:
     rows = [
         item for item in episodes
@@ -1697,6 +1761,23 @@ def _memory_open_loops(episodes: List[Dict[str, Any]], *, max_items: int = 5) ->
     ]
     rows.sort(key=lambda item: (-float(item.get("salience") or 0.0), -float(item.get("occurred_at") or 0.0)))
     return rows[: max(1, int(max_items))]
+
+
+def _memory_fact_needs_review(key: str, fact: Dict[str, Any], *, now: float) -> bool:
+    if key not in _CHANGEABLE_MEMORY_KEYS or _temporary_fact_expiry(fact):
+        return False
+    confirmed_at = _as_float(fact.get("last_confirmed_at"), _as_float(fact.get("updated_at"), 0.0))
+    return not confirmed_at or now - confirmed_at >= _MEMORY_REVIEW_DAYS * 86_400
+
+
+def _memory_expiration_date(value: Any) -> float:
+    text = _as_text(value).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text, flags=re.ASCII):
+        return 0.0
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return 0.0
 
 
 def _memory_is_sensitive_key(key: Any) -> bool:
@@ -1708,13 +1789,25 @@ def _memory_profile_card(redis_obj: Any, owner_doc_key: str, doc: Dict[str, Any]
     cache_key = _memory_aux_key("profile", owner_doc_key)
     source_updated_at = _as_float(doc.get("last_updated"), 0.0, min_value=0.0)
     cached = _memory_load_json(redis_obj, cache_key, {})
-    if _as_float(cached.get("source_updated_at"), -1.0) == source_updated_at and isinstance(cached.get("items"), list):
-        return cached
     facts = doc.get("facts") if isinstance(doc.get("facts"), dict) else {}
+    now = time.time()
+    eligible = {
+        key: fact for key, fact in facts.items()
+        if isinstance(fact, dict) and not _memory_is_sensitive_key(key)
+        and not _memory_fact_needs_review(key, fact, now=now)
+    }
+    limit = max(3, int(max_items))
+    cached_items = cached.get("items")
+    if (
+        _as_float(cached.get("source_updated_at"), -1.0) == source_updated_at
+        and cached.get("max_items") == limit
+        and isinstance(cached_items, list)
+        and len(cached_items) == min(limit, len(eligible))
+        and all(isinstance(item, dict) and item.get("key") in eligible for item in cached_items)
+    ):
+        return cached
     ranked: List[Tuple[int, float, float, str, Dict[str, Any]]] = []
-    for key, fact in facts.items():
-        if not isinstance(fact, dict) or _memory_is_sensitive_key(key):
-            continue
+    for key, fact in eligible.items():
         priority = _PROFILE_CARD_PRIORITY.index(key) if key in _PROFILE_CARD_PRIORITY else len(_PROFILE_CARD_PRIORITY) + 1
         ranked.append(
             (
@@ -1728,13 +1821,14 @@ def _memory_profile_card(redis_obj: Any, owner_doc_key: str, doc: Dict[str, Any]
     ranked.sort(key=lambda row: row[:4])
     items = [
         {"key": key, "value": fact.get("value")}
-        for _priority, _confidence, _confirmed, key, fact in ranked[: max(3, int(max_items))]
+        for _priority, _confidence, _confirmed, key, fact in ranked[:limit]
     ]
     card = {
         "schema_version": _MEMORY_AUX_SCHEMA_VERSION,
         "owner_doc_key": owner_doc_key,
         "source_updated_at": source_updated_at,
-        "updated_at": time.time(),
+        "max_items": limit,
+        "updated_at": now,
         "items": items,
     }
     _memory_save_json(redis_obj, cache_key, card)
@@ -1779,17 +1873,18 @@ def _memory_consolidate_doc(doc: Dict[str, Any], *, scope: str, now_ts: Optional
         winner = old_fact if old_updated > current_updated else current
         loser = current if winner is old_fact else old_fact
         retired = doc.get("retired_facts") if isinstance(doc.get("retired_facts"), list) else []
-        retired.append(
-            {
-                "key": canonical_key,
-                "value": loser.get("value"),
-                "confidence": _coerce_confidence(loser.get("confidence")),
-                "evidence": _coerce_evidence(loser.get("evidence")),
-                "valid_from": _as_float(loser.get("valid_from"), _as_float(loser.get("updated_at"), ts_now)),
-                "valid_to": ts_now,
-                "reason": "consolidated",
-            }
-        )
+        if not _temporary_fact_expiry(loser):
+            retired.append(
+                {
+                    "key": canonical_key,
+                    "value": loser.get("value"),
+                    "confidence": _coerce_confidence(loser.get("confidence")),
+                    "evidence": _coerce_evidence(loser.get("evidence")),
+                    "valid_from": _as_float(loser.get("valid_from"), _as_float(loser.get("updated_at"), ts_now)),
+                    "valid_to": ts_now,
+                    "reason": "consolidated",
+                }
+            )
         doc["retired_facts"] = retired[-100:]
         facts[canonical_key] = winner
         facts.pop(old_key, None)
@@ -1814,8 +1909,11 @@ def _run_memory_consolidation(redis_obj: Any, settings: Dict[str, Any], *, now_t
             if not key:
                 continue
             try:
-                doc = load_doc(redis_obj, key, now=ts_now)
-                changes = _memory_consolidate_doc(doc, scope=scope, now_ts=ts_now)
+                doc = load_doc(redis_obj, key, now=ts_now, include_expired=True)
+                before = len(doc["facts"])
+                prune_expired_facts(doc, now=ts_now)
+                expired = before - len(doc["facts"])
+                changes = _memory_consolidate_doc(doc, scope=scope, now_ts=ts_now) + expired
                 if changes:
                     save_doc(redis_obj, key, doc, now=ts_now)
                     changed_docs += 1
@@ -2283,7 +2381,7 @@ def _memory_scope_id_for_history(platform: str, history_scope_id: str) -> str:
     return _voice_context_room_id(_load_voice_history_context(history_scope_id), history_scope_id)
 
 
-def _discover_scopes(platform: str) -> List[Tuple[str, str]]:
+def _discover_scopes(platform: str, *, strict: bool = False) -> List[Tuple[str, str]]:
     p = normalize_segment(platform, default="")
     if not p:
         return []
@@ -2293,6 +2391,8 @@ def _discover_scopes(platform: str) -> List[Tuple[str, str]]:
             if int(redis_client.llen("webui:chat_history") or 0) > 0:
                 return [("webui:chat_history", "chat")]
         except Exception:
+            if strict:
+                raise
             return []
         return []
 
@@ -2326,6 +2426,8 @@ def _discover_scopes(platform: str) -> List[Tuple[str, str]]:
                     continue
                 out.append((key, scope_id))
     except Exception:
+        if strict:
+            raise
         return []
 
     out.sort(key=lambda row: (str(row[1]), str(row[0])))
@@ -2406,6 +2508,7 @@ def _message_timestamp(entry: Dict[str, Any], now_ts: float) -> float:
     return now_ts
 
 
+_MEMORY_HISTORY_ERASED_AT = "mem:history_erased_at"
 _MEMORY_CURSOR_VERSION = 2
 _MEMORY_CURSOR_ANCHOR_ROWS = 4
 _MEMORY_CURSOR_SCAN_MIN_ROWS = 512
@@ -2473,6 +2576,7 @@ def _history_cursor_start(
     total_len: int,
     cursor_state: Dict[str, Any],
     lookback_limit: int,
+    recover_partial_anchor: bool = False,
 ) -> int:
     version = _as_int(cursor_state.get("version"), 0, min_value=0)
     position = _as_int(cursor_state.get("position"), 0, min_value=0)
@@ -2514,23 +2618,20 @@ def _history_cursor_start(
     scan_start = max(0, total_len - scan_count)
     scan_rows = redis_client.lrange(history_key, scan_start, total_len - 1) or []
     scan_fingerprints = _history_fingerprints(scan_rows)
-    last_start = len(scan_fingerprints) - anchor_len
-    for offset in range(last_start, -1, -1):
-        if scan_fingerprints[offset : offset + anchor_len] == anchor:
-            return scan_start + offset + anchor_len
+    # A wipe's tail anchor may partly roll out of a capped list. A surviving
+    # suffix still marks the last message before the wipe.
+    for length in range(anchor_len, 0 if recover_partial_anchor else anchor_len - 1, -1):
+        suffix = anchor[-length:]
+        for offset in range(len(scan_fingerprints) - length, -1, -1):
+            if scan_fingerprints[offset : offset + length] == suffix:
+                return scan_start + offset + length
 
     # The list completely rolled over or was reset. The missing portion is no
     # longer recoverable, but the newest bounded window still is.
     return max(0, total_len - lookback_limit)
 
 
-def _save_history_cursor(
-    *,
-    cursor_redis_key: str,
-    history_key: str,
-    position: int,
-    total_len: int,
-) -> None:
+def _history_cursor_value(history_key: str, position: int, total_len: int) -> str:
     safe_position = max(0, min(int(position), int(total_len)))
     anchor_start = max(0, safe_position - _MEMORY_CURSOR_ANCHOR_ROWS)
     anchor_rows = (
@@ -2544,10 +2645,17 @@ def _save_history_cursor(
         "list_length": max(0, int(total_len)),
         "anchor": _history_fingerprints(anchor_rows),
     }
-    redis_client.set(
-        cursor_redis_key,
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
-    )
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _save_history_cursor(
+    *,
+    cursor_redis_key: str,
+    history_key: str,
+    position: int,
+    total_len: int,
+) -> None:
+    redis_client.set(cursor_redis_key, _history_cursor_value(history_key, position, total_len))
 
 
 def _memory_extraction_failure_key(platform: Any, scope_id: Any) -> str:
@@ -2655,6 +2763,7 @@ def _normalize_history_entry(
     index: int,
     raw_entry: Any,
     now_ts: float,
+    learn_after: float = 0.0,
 ) -> Optional[Dict[str, Any]]:
     if not _memory_history_entry_is_candidate(platform, raw_entry):
         return None
@@ -2663,6 +2772,10 @@ def _normalize_history_entry(
     except Exception:
         return None
     if not isinstance(entry, dict):
+        return None
+
+    recorded_at = _message_timestamp(entry, 0.0)
+    if recorded_at and recorded_at <= learn_after:
         return None
 
     role_raw = _as_text(entry.get("role")).strip().lower()
@@ -2733,7 +2846,7 @@ def _normalize_history_entry(
         "user_id": user_id,
         "user_name": username if username else user_id,
         "role": role,
-        "timestamp": _message_timestamp(entry, now_ts),
+        "timestamp": recorded_at or now_ts,
         "text": text,
         "message_id": _normalized_message_id(
             platform,
@@ -2981,15 +3094,31 @@ def _normalize_episode_observation(
     known_message_ids: set[str],
     message_timestamps: Dict[str, float],
     fallback_evidence_id: str,
+    open_episode_ids: set[str],
+    user_messages: Dict[str, Dict[str, Any]],
+    user_id: str = "",
 ) -> Optional[Dict[str, Any]]:
     if not isinstance(row, dict):
         return None
     evidence = _memory_string_list(row.get("evidence") or row.get("evidence_message_ids"), max_items=8, max_chars=160)
     evidence = [item for item in evidence if item in known_message_ids]
-    if not evidence and fallback_evidence_id:
+    existing_id = _as_text(row.get("existing_episode_id")).strip()
+    if existing_id:
+        evidence = [
+            item for item in evidence
+            if item in user_messages and (
+                not user_id or normalize_segment(user_messages[item].get("user_id")) == normalize_segment(user_id)
+            )
+        ]
+        if (
+            not evidence or existing_id not in open_episode_ids
+            or _as_text(row.get("status")).lower().strip() not in _CLOSED_EPISODE_STATUSES
+        ):
+            return None
+    elif not evidence and fallback_evidence_id:
         evidence = [fallback_evidence_id]
     occurred_at = max((message_timestamps.get(item, 0.0) for item in evidence), default=0.0)
-    payload = dict(row)
+    payload = {**row, "id": existing_id}
     payload["evidence"] = evidence
     payload["occurred_at"] = occurred_at or time.time()
     return _memory_normalize_episode(payload)
@@ -3004,6 +3133,8 @@ def _normalize_observation_payload(
     current_user_profiles: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
     current_room_profile: Optional[Dict[str, Dict[str, Any]]] = None,
     message_timestamps: Optional[Dict[str, float]] = None,
+    user_messages: Optional[Dict[str, Dict[str, Any]]] = None,
+    open_commitments: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     user_ids_lookup = {normalize_segment(user_id): user_id for user_id in known_user_ids}
     room_rows: List[Dict[str, Any]] = []
@@ -3020,6 +3151,23 @@ def _normalize_observation_payload(
         norm = normalize_segment(text)
         return user_ids_lookup.get(norm, text)
 
+    def _apply_expiration(obs: Dict[str, Any], row: Dict[str, Any], user_id: str = "") -> bool:
+        date = _as_text(row.get("expires_on")).strip()
+        if not date:
+            return True
+        deadline = _memory_expiration_date(date)
+        if not deadline or obs["candidate_key"] == "user_wants_you_to_remember":
+            return False
+        pattern = r"\b(?:until|expires?\s+on)\s+" + re.escape(date) + r"\b"
+        for message_id in _memory_string_list(row.get("evidence"), max_items=8):
+            message = (user_messages or {}).get(message_id, {})
+            if user_id and normalize_segment(message.get("user_id")) != normalize_segment(user_id):
+                continue
+            if re.search(pattern, _as_text(message.get("text")), flags=re.IGNORECASE):
+                obs.update(retention="temporary", expires_at=deadline)
+                return True
+        return False
+
     def _append_room(row: Dict[str, Any]) -> None:
         obs = _normalize_observation(
             row,
@@ -3027,7 +3175,7 @@ def _normalize_observation_payload(
             known_message_ids=known_message_ids,
             fallback_evidence_id=fallback_evidence_id,
         )
-        if obs:
+        if obs and _apply_expiration(obs, row):
             room_rows.append(obs)
 
     def _append_user(row: Dict[str, Any]) -> None:
@@ -3044,8 +3192,9 @@ def _normalize_observation_payload(
             user_id = known_user_ids[0]
         if not user_id or user_id.lower() in {"assistant", "unknown_user"}:
             return
-        obs["user_id"] = user_id
-        user_rows.append(obs)
+        if _apply_expiration(obs, row, user_id):
+            obs["user_id"] = user_id
+            user_rows.append(obs)
 
     def _append_room_removal(row: Dict[str, Any]) -> None:
         removal = _normalize_removal(
@@ -3083,20 +3232,27 @@ def _normalize_observation_payload(
         user_removals.append(removal)
 
     def _append_episode(row: Dict[str, Any], *, user_scoped: bool) -> None:
+        user_id = ""
+        open_items = (open_commitments or {}).get("room") or []
+        if user_scoped:
+            user_id = _coerce_user_id(row.get("user_id"))
+            if not user_id and len(known_user_ids) == 1:
+                user_id = known_user_ids[0]
+            if not user_id or user_id not in user_ids_lookup.values():
+                return
+            open_items = ((open_commitments or {}).get("users") or {}).get(user_id) or []
         episode = _normalize_episode_observation(
             row,
             known_message_ids=known_message_ids,
             message_timestamps=message_timestamps or {},
             fallback_evidence_id=fallback_evidence_id,
+            open_episode_ids={item["id"] for item in open_items},
+            user_messages=user_messages or {},
+            user_id=user_id,
         )
         if not episode:
             return
         if user_scoped:
-            user_id = _coerce_user_id(row.get("user_id"))
-            if not user_id and len(known_user_ids) == 1:
-                user_id = known_user_ids[0]
-            if not user_id or user_id.lower() in {"assistant", "unknown_user"}:
-                return
             episode["user_id"] = user_id
             user_episodes.append(episode)
         else:
@@ -3172,6 +3328,7 @@ def _llm_extract_observations(
     messages: List[Dict[str, Any]],
     current_user_profiles: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
     current_room_profile: Optional[Dict[str, Dict[str, Any]]] = None,
+    open_commitments: Optional[Dict[str, Any]] = None,
 ) -> Any:
     if llm_client is None:
         return None
@@ -3190,6 +3347,7 @@ def _llm_extract_observations(
         "allowed_room_keys": list(_ROOM_ALLOWED_FACT_KEYS),
         "current_user_profiles": current_user_profiles or {},
         "current_room_profile": current_room_profile or {},
+        "open_commitments": open_commitments or {},
         "messages": messages,
     }
     system_prompt = (
@@ -3234,9 +3392,10 @@ def _llm_extract_observations(
         "- Compare messages with current_room_profile and emit only meaningful room updates/additions.\n"
         "- Use room_removals only when messages explicitly revoke or resolve an existing room fact.\n"
         "- If no meaningful change for a room key, omit it.\n"
-        "- Do not include ttl/expiry fields.\n"
+        "- For a useful temporary fact with an explicit deadline in a user message, include expires_on as YYYY-MM-DD and cite that message. Accept explicit 'until YYYY-MM-DD' or 'expires on YYYY-MM-DD' language. Never guess a date or use expiry for explicitly saved notes.\n"
         "- Episodes are meaningful dated experiences, decisions, outcomes, milestones, ongoing projects, or commitments—not ordinary small talk or one-off requests.\n"
         "- Emit only high-value episodes that would help a future conversation. Use status=open for unfinished projects/commitments and historical for completed past context unless a more specific status applies.\n"
+        "- If a user explicitly completes, resolves, or cancels a supplied open commitment, emit its exact existing_episode_id, original summary, closed status and cited user evidence in the same scope. Match the actual task even if the completion is phrased differently. Never close a commitment based on strong similarity alone.\n"
         "- Do not put secrets, credentials, or inferred sensitive traits in episodes.\n"
         "- If no valid observations exist, return empty arrays.\n"
     )
@@ -3247,7 +3406,10 @@ def _llm_extract_observations(
         "credentials, secrets, tokens, passwords, API keys, or guessed sensitive attributes. Compare against the current "
         "profiles and emit only meaningful additions, refinements, or explicit corrections. Use removals only when a message "
         "explicitly revokes or resolves an existing fact, and copy the exact existing key. Evidence entries must be supplied "
-        "message IDs; user observations must target a supplied known user ID."
+        "message IDs; user observations must target a supplied known user ID. Only include expires_on as YYYY-MM-DD for temporary facts "
+        "with that exact deadline explicitly stated in evidence by the user. Never guess a deadline. "
+        "When a user explicitly completes or cancels a supplied open commitment, return its exact existing_episode_id, "
+        "original summary, closed status, and user evidence in the same scope."
     )
     observation_properties = {
         "candidate_key": {"type": "string"},
@@ -3255,6 +3417,7 @@ def _llm_extract_observations(
         "confidence": {"type": "number"},
         "evidence": {"type": "array", "items": {"type": "string"}},
         "explicit_correction": {"type": "boolean"},
+        "expires_on": {"type": "string"},
     }
     removal_properties = {
         "candidate_key": {"type": "string"},
@@ -3262,6 +3425,7 @@ def _llm_extract_observations(
         "evidence": {"type": "array", "items": {"type": "string"}},
     }
     episode_properties = {
+        "existing_episode_id": {"type": "string"},
         "summary": {"type": "string"},
         "kind": {"type": "string", "enum": sorted(_EPISODE_KINDS)},
         "topics": {"type": "array", "items": {"type": "string"}},
@@ -3375,6 +3539,11 @@ def _llm_extract_observations(
         fallback_evidence_id=fallback_evidence_id,
         current_user_profiles=current_user_profiles,
         current_room_profile=current_room_profile,
+        open_commitments=open_commitments,
+        user_messages={
+            _as_text(item.get("message_id")).strip(): item
+            for item in messages if isinstance(item, dict) and item.get("role") == "user"
+        },
         message_timestamps={
             _as_text(item.get("message_id")).strip(): _as_float(item.get("timestamp"), time.time(), min_value=0.0)
             for item in messages
@@ -3411,11 +3580,13 @@ def _process_scope(
     if total_len <= 0:
         return {"processed_messages": 0, "updated_facts": 0, "updated_docs": 0}
 
+    learn_after = _as_float(redis_client.get(_MEMORY_HISTORY_ERASED_AT), 0.0)
     cursor_idx = _history_cursor_start(
         history_key=history_key,
         total_len=total_len,
         cursor_state=cursor_state,
         lookback_limit=lookback_limit,
+        recover_partial_anchor=bool(learn_after),
     )
 
     if cursor_idx >= total_len:
@@ -3467,6 +3638,7 @@ def _process_scope(
             index=abs_index,
             raw_entry=raw_row,
             now_ts=ts_now,
+            learn_after=learn_after,
         )
         if item:
             normalized_messages.append(item)
@@ -3497,6 +3669,24 @@ def _process_scope(
         now_ts=ts_now,
     )
 
+    open_commitments = {}
+    if episodic_memory:
+        open_commitments = {
+            "room": _memory_open_loops(
+                _memory_load_episodes(redis_client, room_doc_key(platform, memory_scope_id)), max_items=12,
+            ),
+            "users": {},
+        }
+        for user_id in known_user_ids:
+            target = _memory_user_doc_target(
+                redis_obj=redis_client, platform=platform, user_id=user_id,
+                display_name=user_display_names.get(user_id) or user_id,
+                use_people_identities=use_people_identities,
+            )
+            open_commitments["users"][user_id] = _memory_open_loops(
+                _memory_load_episodes(redis_client, target["doc_key"]), max_items=12,
+            )
+
     observations = _llm_extract_observations(
         llm_client,
         platform=platform,
@@ -3504,6 +3694,7 @@ def _process_scope(
         messages=normalized_messages,
         current_user_profiles=current_user_profiles,
         current_room_profile=current_room_profile,
+        open_commitments=open_commitments,
     )
     if isinstance(observations, _MemoryExtractionFailure) or observations is None:
         failure = observations if isinstance(observations, _MemoryExtractionFailure) else _MemoryExtractionFailure(
@@ -4297,12 +4488,18 @@ def run_core_system_task(*, task_id: str, **_kwargs) -> Dict[str, Any]:
     return _run_memory_cycle_once(llm_client, settings)
 
 
+def _memory_core_record_keys(scope: str) -> List[str]:
+    keys = set(_memory_core_scan_keys(f"mem:{scope}:*"))
+    keys.update("mem:" + key.removeprefix("mem:episodes:") for key in _memory_core_scan_keys(f"mem:episodes:{scope}:*"))
+    return sorted(keys)
+
+
 def _memory_core_doc_discovery() -> Dict[str, Any]:
     user_rows: List[Dict[str, Any]] = []
     room_rows: List[Dict[str, Any]] = []
 
     try:
-        for raw_key in redis_client.scan_iter(match="mem:user:*", count=200):
+        for raw_key in _memory_core_record_keys("user"):
             key = str(raw_key or "").strip()
             if not key:
                 continue
@@ -4352,7 +4549,7 @@ def _memory_core_doc_discovery() -> Dict[str, Any]:
         pass
 
     try:
-        for raw_key in redis_client.scan_iter(match="mem:room:*", count=200):
+        for raw_key in _memory_core_record_keys("room"):
             key = str(raw_key or "").strip()
             if not key:
                 continue
@@ -4451,6 +4648,8 @@ def _memory_core_fact_rows(
                 "confidence": f"{float(item.get('confidence') or 0.0):.2f}",
                 "evidence_count": len(evidence),
                 "updated_at": _format_unix_ts(item.get("updated_at")),
+                "last_confirmed_at": _format_unix_ts(item.get("last_confirmed_at")),
+                "expires_at": _format_unix_ts(item.get("expires_at")),
             }
         )
     return rows
@@ -5136,7 +5335,7 @@ def _memory_core_forget_fact_keys(scope: str, platform: Any, scope_id: Any, keys
             return {"ok": False, "error": "No matching memory keys found.", "deleted": 0}
 
         facts = doc.get("facts") if isinstance(doc.get("facts"), dict) else {}
-        if facts:
+        if facts or doc.get("retired_facts") or doc.get("forgotten_keys"):
             save_memory_core_doc(redis_client, doc_key, doc, now=time.time())
             return {"ok": True, "deleted": deleted, "deleted_doc": False}
 
@@ -5167,55 +5366,53 @@ def _memory_core_forget_doc(scope: str, platform: Any, scope_id: Any) -> Dict[st
         return {"ok": False, "error": f"Memory document delete failed: {exc}"}
 
 
-def _memory_core_wipe_all_data() -> Dict[str, Any]:
+def _memory_core_wipe_all_data(*, skip_retained_history: bool = True) -> Dict[str, Any]:
+    if not _MEMORY_TASK_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "Memory learning is running. Try erasing memory again when it finishes."}
     patterns = (
-        "mem:user:*",
-        "mem:room:*",
-        "mem:cursor:*",
-        "mem:extract_failure:*",
-        "mem:identity_alias:*",
-        "mem:identity_name:*",
-        "mem:episodes:*",
-        "mem:profile:*",
-        "mem:retrieval:*",
-        "tater:room_label:*",
-        "tater:user_label:*",
+        "mem:user:*", "mem:room:*", "mem:cursor:*", "mem:extract_failure:*",
+        "mem:identity_alias:*", "mem:identity_name:*", "mem:episodes:*",
+        "mem:profile:*", "mem:retrieval:*", "tater:room_label:*", "tater:user_label:*",
     )
-    deleted_by_pattern: Dict[str, int] = {}
-    deleted_total = 0
-
-    def _delete_matching(pattern: str) -> int:
-        removed = 0
-        batch: List[str] = []
-        for raw_key in redis_client.scan_iter(match=pattern, count=500):
-            key = str(raw_key or "").strip()
-            if not key:
-                continue
-            batch.append(key)
-            if len(batch) >= 200:
-                removed += int(redis_client.delete(*batch) or 0)
-                batch = []
-        if batch:
-            removed += int(redis_client.delete(*batch) or 0)
-        return removed
-
     try:
+        erased_at = time.time()
+        cursors = {}
+        if skip_retained_history:
+            for platform in _SUPPORTED_PLATFORMS:
+                for history_key, scope_id in _discover_scopes(platform, strict=True):
+                    length = int(redis_client.llen(history_key) or 0)
+                    if length:
+                        cursors[cursor_key(platform, scope_id)] = _history_cursor_value(history_key, length, length)
+
+        # Publish cursor positions with the deletion. A failed scan can't erase
+        # memories without also protecting the corresponding retained history.
+        pipe = redis_client.pipeline()
+        delete_patterns = []
         for pattern in patterns:
-            removed = _delete_matching(pattern)
-            deleted_by_pattern[pattern] = removed
-            deleted_total += removed
+            keys = sorted(set(redis_client.scan_iter(match=pattern, count=500)))
+            for offset in range(0, len(keys), 200):
+                pipe.delete(*keys[offset : offset + 200])
+                delete_patterns.append(pattern)
+        pipe.delete("mem:stats:memory_core")
+        delete_patterns.append("mem:stats:memory_core")
+        if skip_retained_history:
+            for key, value in cursors.items():
+                pipe.set(key, value)
+            pipe.set(_MEMORY_HISTORY_ERASED_AT, str(erased_at))
 
-        stats_removed = int(redis_client.delete("mem:stats:memory_core") or 0)
-        deleted_by_pattern["mem:stats:memory_core"] = stats_removed
-        deleted_total += stats_removed
-
+        deleted_by_pattern = dict.fromkeys((*patterns, "mem:stats:memory_core"), 0)
+        for pattern, removed in zip(delete_patterns, pipe.execute()):
+            deleted_by_pattern[pattern] += int(removed or 0)
+        _MEMORY_USER_NAME_CACHE.clear()
         return {
             "ok": True,
-            "deleted_total": deleted_total,
+            "deleted_total": sum(deleted_by_pattern.values()),
             "deleted_by_pattern": deleted_by_pattern,
         }
     except Exception as exc:
         return {"ok": False, "error": f"Memory wipe failed: {exc}"}
+    finally:
+        _MEMORY_TASK_LOCK.release()
 
 
 def _memory_core_scan_keys(pattern: str) -> List[str]:
@@ -5241,17 +5438,16 @@ def _memory_core_backup_payload() -> Dict[str, Any]:
     user_labels: Dict[str, str] = {}
     aux_docs: Dict[str, str] = {}
 
-    for key in _memory_core_scan_keys("mem:user:*"):
-        value = redis_client.get(key)
-        if value is None:
-            continue
-        user_docs[key] = str(value)
-
-    for key in _memory_core_scan_keys("mem:room:*"):
-        value = redis_client.get(key)
-        if value is None:
-            continue
-        room_docs[key] = str(value)
+    for scope, docs in (("user", user_docs), ("room", room_docs)):
+        for key in _memory_core_scan_keys(f"mem:{scope}:*"):
+            raw = redis_client.get(key)
+            if raw is None:
+                continue
+            doc = _memory_store_module["parse_memory_doc"](raw)
+            if prune_expired_facts(doc):
+                docs[key] = _memory_store_module["memory_doc_to_json"](doc)
+            else:
+                docs[key] = _as_text(raw)
 
     for key in _memory_core_scan_keys("mem:cursor:*"):
         value = redis_client.get(key)
@@ -5286,8 +5482,19 @@ def _memory_core_backup_payload() -> Dict[str, Any]:
     for pattern in ("mem:episodes:*", "mem:profile:*", "mem:retrieval:*"):
         for key in _memory_core_scan_keys(pattern):
             value = redis_client.get(key)
-            if value is not None:
-                aux_docs[key] = str(value)
+            if value is None:
+                continue
+            if pattern == "mem:profile:*":
+                owner = "mem:" + key.removeprefix("mem:profile:")
+                raw_doc = user_docs.get(owner) or room_docs.get(owner)
+                doc = _memory_store_module["parse_memory_doc"](raw_doc)
+                profile = _memory_load_json(redis_client, key, {})
+                if not profile or any(
+                    item.get("key") not in doc["facts"]
+                    for item in profile.get("items") or [] if isinstance(item, dict)
+                ):
+                    continue
+            aux_docs[key] = _as_text(value)
 
     settings = redis_client.hgetall("memory_core_settings") or {}
     stats = redis_client.hgetall("mem:stats:memory_core") or {}
@@ -5297,6 +5504,7 @@ def _memory_core_backup_payload() -> Dict[str, Any]:
         "backup_version": 3,
         "exported_at": time.time(),
         "exported_at_text": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "history_erased_at": _as_float(redis_client.get(_MEMORY_HISTORY_ERASED_AT), 0.0),
         "counts": {
             "user_docs": len(user_docs),
             "room_docs": len(room_docs),
@@ -5400,7 +5608,9 @@ def _memory_core_import_backup_payload(
 
     try:
         if replace_existing:
-            _memory_core_wipe_all_data()
+            wipe = _memory_core_wipe_all_data(skip_retained_history=False)
+            if not wipe.get("ok"):
+                return wipe
             if restore_settings:
                 redis_client.delete("memory_core_settings")
 
@@ -5421,6 +5631,10 @@ def _memory_core_import_backup_payload(
             pipe.set(key, value)
         for key, value in aux_docs.items():
             pipe.set(key, value)
+        restored_floor = _as_float(payload.get("history_erased_at"), 0.0)
+        current_floor = _as_float(redis_client.get(_MEMORY_HISTORY_ERASED_AT), 0.0)
+        if current_floor < restored_floor <= time.time():
+            pipe.set(_MEMORY_HISTORY_ERASED_AT, str(restored_floor))
         pipe.execute()
 
         if stats:
@@ -5827,14 +6041,7 @@ def get_htmlui_tab_data(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
         )
 
     return {
-        "summary": "Memory index across user and room memory datasets.",
-        "stats": [
-            {"label": "Users", "value": int(discovery.get("user_count") or 0)},
-            {"label": "Rooms", "value": int(discovery.get("room_count") or 0)},
-            {"label": "Facts", "value": int(discovery.get("fact_count") or 0)},
-            {"label": "Processed", "value": int(stats.get("processed_messages") or 0)},
-            {"label": "Updated Docs", "value": int(stats.get("updated_docs") or 0)},
-        ],
+        "summary": "",
         "items": items,
         "empty_message": "No memory documents found yet.",
         "ui": _memory_core_ui_manager_payload(discovery=discovery, stats=stats),
@@ -6802,67 +7009,7 @@ def _memory_core_ui_pretty_key(value: Any) -> str:
     return text[:1].upper() + text[1:] if text else "Memory"
 
 
-def _memory_core_ui_memory_orb_data_uri(
-    label: str,
-    *,
-    fact_count: int,
-    episode_count: int,
-    room: bool = False,
-) -> str:
-    import base64
-    import html
-
-    clean_label = " ".join(_memory_core_ui_clean_text(label).split()) or ("Room" if room else "Person")
-    words = [part for part in re.findall(r"[A-Za-z0-9]+", clean_label) if part]
-    initials = "".join(part[0] for part in words[:2]).upper() or ("R" if room else "T")
-    escaped_initials = html.escape(initials[:2])
-    escaped_label = html.escape(clean_label[:26])
-    icon = "⌂" if room else escaped_initials
-    svg = f"""
-<svg xmlns="http://www.w3.org/2000/svg" width="360" height="210" viewBox="0 0 360 210">
-  <defs>
-    <radialGradient id="bg" cx="50%" cy="42%" r="70%">
-      <stop offset="0" stop-color="#3b210f"/>
-      <stop offset="0.55" stop-color="#15100d"/>
-      <stop offset="1" stop-color="#080706"/>
-    </radialGradient>
-    <radialGradient id="orb" cx="38%" cy="30%" r="72%">
-      <stop offset="0" stop-color="#ffd59b"/>
-      <stop offset="0.22" stop-color="#ff9f38"/>
-      <stop offset="0.68" stop-color="#d85b13"/>
-      <stop offset="1" stop-color="#6f2308"/>
-    </radialGradient>
-    <filter id="glow" x="-80%" y="-80%" width="260%" height="260%">
-      <feGaussianBlur stdDeviation="8" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-    <linearGradient id="line" x1="0" x2="1">
-      <stop stop-color="#ff7a18" stop-opacity="0.08"/>
-      <stop offset="0.5" stop-color="#ffb15d" stop-opacity="0.8"/>
-      <stop offset="1" stop-color="#ff7a18" stop-opacity="0.08"/>
-    </linearGradient>
-  </defs>
-  <rect width="360" height="210" rx="24" fill="url(#bg)"/>
-  <path d="M22 178 C78 132 104 187 163 132 S271 82 340 30" fill="none" stroke="url(#line)" stroke-width="2"/>
-  <circle cx="92" cy="94" r="58" fill="#ff7a18" opacity="0.18" filter="url(#glow)"/>
-  <circle cx="92" cy="94" r="43" fill="url(#orb)" filter="url(#glow)"/>
-  <circle cx="78" cy="78" r="4" fill="#ffe5c2" opacity="0.72"/>
-  <circle cx="108" cy="108" r="6" fill="#8c310c" opacity="0.42"/>
-  <circle cx="105" cy="72" r="3" fill="#7a2708" opacity="0.45"/>
-  <text x="92" y="103" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="24" font-weight="800" fill="#fff8ec">{icon}</text>
-  <circle cx="174" cy="58" r="6" fill="#ffb15d" filter="url(#glow)"/>
-  <circle cx="220" cy="106" r="5" fill="#ff7a18" filter="url(#glow)"/>
-  <circle cx="286" cy="62" r="4" fill="#ffd39b" filter="url(#glow)"/>
-  <path d="M135 82 L169 60 M137 107 L215 106 M179 62 L281 63" stroke="#ff9b3d" stroke-opacity="0.44" stroke-width="1.5"/>
-  <text x="157" y="151" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="18" font-weight="700" fill="#fff6e8">{escaped_label}</text>
-  <text x="157" y="174" font-family="-apple-system,BlinkMacSystemFont,sans-serif" font-size="12" fill="#d9b99d">{int(fact_count)} things known · {int(episode_count)} chapters</text>
-</svg>""".strip()
-    encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
-    return f"data:image/svg+xml;base64,{encoded}"
-
-
-def _memory_core_ui_known_rows(doc: Dict[str, Any], *, scope: str) -> List[Dict[str, Any]]:
-    fact_rows = _memory_core_fact_rows(doc, max_items=500, value_max_chars=280)
+def _memory_core_ui_known_rows(fact_rows: List[Dict[str, Any]], *, scope: str) -> List[Dict[str, Any]]:
     category_map = _MEMORY_USER_FACT_TO_CATEGORY if scope == "user" else _MEMORY_ROOM_FACT_TO_CATEGORY
     rows: List[Dict[str, Any]] = []
     for row in fact_rows:
@@ -6873,7 +7020,8 @@ def _memory_core_ui_known_rows(doc: Dict[str, Any], *, scope: str) -> List[Dict[
                 "memory": _memory_core_ui_pretty_key(row.get("key")),
                 "value": _memory_core_ui_clean_text(row.get("value")),
                 "why": f"Told directly · {source_count} source{'s' if source_count != 1 else ''}" if source_count else "Saved profile memory",
-                "updated": _memory_core_ui_clean_text(row.get("updated_at")) or "Unknown",
+                "updated": _memory_core_ui_clean_text(row.get("last_confirmed_at")) or "Unknown",
+                "expires": _memory_core_ui_clean_text(row.get("expires_at")),
             }
         )
     return rows
@@ -6962,152 +7110,78 @@ def _memory_core_ui_profile_sensor_rows(
     return rows
 
 
-def _memory_core_ui_friendly_card(row: Dict[str, Any], *, scope: str) -> Optional[Dict[str, Any]]:
+def _memory_core_ui_date(value: Any) -> str:
+    text = _memory_core_ui_clean_text(value)
+    try:
+        date = datetime.fromisoformat(text)
+    except ValueError:
+        return text or "Unknown"
+    clock = date.strftime("%I:%M %p").lstrip("0")
+    return f"{date:%b} {date.day}, {date.year} · {clock}"
+
+
+def _memory_core_ui_record_card(row: Dict[str, Any], *, scope: str) -> Optional[Dict[str, Any]]:
     platform = _memory_core_ui_clean_text(row.get("platform")) or "unknown"
-    scope_id = _memory_core_ui_clean_text(row.get("user_id") if scope == "user" else row.get("room_id"))
+    is_person = scope == "user"
+    scope_id = _memory_core_ui_clean_text(row.get("user_id" if is_person else "room_id"))
     if not scope_id:
         return None
-    name = _memory_core_ui_clean_text(
-        row.get("user_name") if scope == "user" else row.get("room_name")
-    ) or scope_id
+    name = _memory_core_ui_clean_text(row.get("user_name" if is_person else "room_name")) or scope_id
     doc = row.get("doc") if isinstance(row.get("doc"), dict) else {}
     doc_key = _memory_core_ui_clean_text(row.get("doc_key")) or _memory_core_resolve_doc_key(scope, platform, scope_id)
     episodes = list(row.get("episodes") or [])
-    known_rows = _memory_core_ui_known_rows(doc, scope=scope)
+    fact_rows = _memory_core_fact_rows(doc, max_items=500, value_max_chars=300)
+    known_rows = _memory_core_ui_known_rows(fact_rows, scope=scope)
     episode_rows = _memory_core_ui_episode_rows(episodes)
     open_rows = _memory_core_ui_open_loop_rows(episodes)
     history_rows = _memory_core_ui_history_rows(doc)
     fact_count = int(row.get("fact_count") or 0)
-    episode_count = int(row.get("episode_count") or 0)
-    last_updated = _memory_core_ui_clean_text(row.get("last_updated")) or "Not yet"
-    sections: List[Dict[str, Any]] = []
-    if known_rows:
-        sections.append(
+    last_updated = _memory_core_ui_date(row.get("last_updated"))
+    readouts = [
+        ("known_memories", "Facts & preferences", ["Memory", "What Tater remembers", "Last confirmed"], [
             {
-                "label": "What Tater Knows",
-                "fields": [
-                    {
-                        "key": "known_memories",
-                        "label": "Known memories",
-                        "type": "table",
-                        "columns": _memory_core_ui_table_columns(
-                            ["category", "memory", "value", "why", "updated"],
-                            ["Kind", "Memory", "What Tater Knows", "Why Remembered", "Learned"],
-                        ),
-                        "rows": known_rows,
-                        "read_only": True,
-                    }
-                ],
+                "title": item["memory"], "value": item["value"],
+                "meta": " · ".join([
+                    item["why"], f"Confirmed {_memory_core_ui_date(item['updated'])}",
+                    *([f"Expires {_memory_core_ui_date(item['expires'])}"] if item["expires"] else []),
+                ]),
             }
-        )
-    if episode_rows:
-        sections.append(
-            {
-                "label": "Recent Chapters",
-                "fields": [
-                    {
-                        "key": "recent_chapters",
-                        "label": "Meaningful moments",
-                        "type": "table",
-                        "columns": _memory_core_ui_table_columns(
-                            ["date", "kind", "memory", "status", "why"],
-                            ["When", "Chapter", "What Happened", "Status", "Why Remembered"],
-                        ),
-                        "rows": episode_rows,
-                        "read_only": True,
-                    }
-                ],
-            }
-        )
-    if open_rows:
-        sections.append(
-            {
-                "label": "Still In Progress",
-                "tone": "accent",
-                "fields": [
-                    {
-                        "key": "open_loops",
-                        "label": "Open projects and commitments",
-                        "type": "table",
-                        "columns": _memory_core_ui_table_columns(
-                            ["item", "from", "since"], ["Open Item", "Context", "Since"]
-                        ),
-                        "rows": open_rows,
-                        "read_only": True,
-                    }
-                ],
-            }
-        )
-    if history_rows:
-        sections.append(
-            {
-                "label": "Changed Over Time",
-                "fields": [
-                    {
-                        "key": "memory_history",
-                        "label": "Previous memories",
-                        "type": "table",
-                        "columns": _memory_core_ui_table_columns(
-                            ["memory", "previous", "changed", "reason"],
-                            ["Memory", "Previously", "Changed", "What Changed"],
-                        ),
-                        "rows": history_rows,
-                        "read_only": True,
-                    }
-                ],
-            }
-        )
-    subtitle_bits = [platform, f"{fact_count} known", f"{episode_count} chapter{'s' if episode_count != 1 else ''}"]
-    detail = (
-        "A shared place, its defaults, and the moments Tater remembers there."
-        if scope == "room"
-        else "A living profile built from direct conversations, meaningful moments, and choices over time."
-    )
-    return {
-        "id": f"knows:{scope}:{_memory_core_ui_token(platform, scope_id)}",
-        "group": "knows_rooms" if scope == "room" else "knows_people",
-        "title": name,
-        "subtitle": " · ".join(subtitle_bits),
-        "detail": detail,
-        "hero_image_src": _memory_core_ui_memory_orb_data_uri(
-            name,
-            fact_count=fact_count,
-            episode_count=episode_count,
-            room=scope == "room",
-        ),
-        "hero_image_alt": f"Tater memory constellation for {name}",
-        "hero_badges": [
-            {"label": platform.upper(), "tone": "accent"},
-            {"label": f"{fact_count} memories", "tone": "success" if fact_count else "muted"},
-            {"label": f"{len(open_rows)} open", "tone": "warning" if open_rows else "good"},
-            {"label": f"{len(history_rows)} changed", "tone": "muted"},
-        ],
-        "summary_rows": [
-            {"label": "Last Learned", "value": last_updated},
-            {"label": "Profile Memories", "value": str(fact_count)},
-            {"label": "Meaningful Chapters", "value": str(episode_count)},
-            {"label": "Open Commitments", "value": str(len(open_rows))},
-        ],
-        "sensor_title": "At A Glance",
-        "sensor_rows": _memory_core_ui_profile_sensor_rows(redis_client, doc_key, doc) if scope == "user" else [],
-        "sections": sections,
-        "fields_popup": False,
-        "sections_in_dropdown": False,
-    }
-
-
-def _memory_core_ui_advanced_card(row: Dict[str, Any], *, scope: str) -> Optional[Dict[str, Any]]:
-    platform = _memory_core_ui_clean_text(row.get("platform")) or "unknown"
-    scope_id = _memory_core_ui_clean_text(row.get("user_id") if scope == "user" else row.get("room_id"))
-    if not scope_id:
-        return None
-    name = _memory_core_ui_clean_text(row.get("user_name") if scope == "user" else row.get("room_name")) or scope_id
-    doc = row.get("doc") if isinstance(row.get("doc"), dict) else {}
-    episodes = list(row.get("episodes") or [])
+            for item in known_rows
+        ]),
+        ("recent_chapters", "Recent chapters", ["Chapter", "When", "Context"], [
+            {"title": item["memory"], "value": _memory_core_ui_date(item["date"]), "meta": f"{item['kind']} · {item['status']} · {item['why']}"}
+            for item in episode_rows
+        ]),
+        ("open_loops", "Still in progress", ["Open item", "Context", "Since"], [
+            {"title": item["item"], "value": item["from"], "meta": f"Since {_memory_core_ui_date(item['since'])}"}
+            for item in open_rows
+        ]),
+        ("memory_history", "Memory history", ["Memory", "Previous value", "Changed"], [
+            {"title": item["memory"], "value": item["previous"], "meta": f"{_memory_core_ui_date(item['changed'])} · {item['reason']}"}
+            for item in history_rows
+        ]),
+    ]
+    sections = [
+        {
+            "label": label,
+            "collapsible": key != "known_memories",
+            "fields": [{
+                "key": key,
+                "label": label,
+                "hide_label": True,
+                "type": "table",
+                "presentation": "definition_list",
+                "columns": _memory_core_ui_table_columns(["title", "value", "meta"], columns),
+                "rows": rows,
+                "read_only": True,
+                "empty_message": "No saved facts yet.",
+            }],
+        }
+        for key, label, columns, rows in readouts
+        if rows or key == "known_memories"
+    ]
     facts = doc.get("facts") if isinstance(doc.get("facts"), dict) else {}
-    fact_rows = _memory_core_ui_fact_table_rows(_memory_core_fact_rows(doc, max_items=500, value_max_chars=300), max_rows=500)
     fact_options = [{"value": key, "label": _memory_core_ui_pretty_key(key)} for key in sorted(facts)]
-    edit_options = [{"value": "", "label": "Choose a memory"}] + fact_options
     episode_options = [
         {
             "value": _memory_core_ui_clean_text(item.get("id")),
@@ -7116,96 +7190,129 @@ def _memory_core_ui_advanced_card(row: Dict[str, Any], *, scope: str) -> Optiona
         for item in episodes
         if _memory_core_ui_clean_text(item.get("id"))
     ]
-    combined_raw = {"profile": doc, "episodes": episodes}
+    popup_fields = []
+    if fact_options:
+        popup_fields.extend([
+            {"key": "correct_heading", "type": "section_heading", "label": "Correct a memory"},
+            {"key": "edit_key", "label": "Memory to correct", "type": "select", "value": "",
+             "options": [{"value": "", "label": "Choose a memory"}, *fact_options]},
+            {"key": "edit_value", "label": "Corrected value", "type": "textarea", "value": "",
+             "description": "Enter text, a number, or JSON. The previous value appears in Memory history.",
+             "show_when": {"key": "edit_key", "any_of": [option["value"] for option in fact_options]}},
+        ])
+    expiry_options = [option for option in fact_options if option["value"] != "user_wants_you_to_remember"]
+    if expiry_options:
+        popup_fields.extend([
+            {"key": "expiry_heading", "type": "section_heading", "label": "Temporary memories"},
+            {"key": "expiry_key", "label": "Memory to set an expiration date for", "type": "select", "value": "",
+             "options": [{"value": "", "label": "Choose a memory"}, *expiry_options]},
+            {"key": "expires_on", "label": "Expires on", "type": "text", "value": "", "placeholder": "YYYY-MM-DD",
+             "description": "Expires at midnight on this date in the Tater host's timezone. Leave blank to clear a deadline.",
+             "show_when": {"key": "expiry_key", "any_of": [option["value"] for option in expiry_options]}},
+        ])
+    if fact_options or episode_options:
+        popup_fields.append({"key": "forget_heading", "type": "section_heading", "label": "Forget selected memories"})
+        if fact_options:
+            popup_fields.append({"key": "forget_keys", "label": "Facts to forget", "type": "multiselect", "value": [], "options": fact_options})
+        if episode_options:
+            popup_fields.append({"key": "forget_episode_ids", "label": "Chapters to forget", "type": "multiselect", "value": [], "options": episode_options})
+    if is_person:
+        profile_rows = _memory_core_ui_profile_sensor_rows(redis_client, doc_key, doc)
+        if profile_rows:
+            popup_fields.extend([
+                {"key": "profile_heading", "type": "section_heading", "label": "Profile at a glance"},
+                {"key": "raw_profile_card_json", "label": "Facts in Tater's profile card", "type": "table",
+                 "columns": _memory_core_ui_table_columns(["label", "value"], ["Memory", "Value"]),
+                 "rows": profile_rows, "read_only": True},
+            ])
+    # Raw JSON fields stay in the editor and out of the shared list preview.
+    popup_fields.extend([
+        {"key": "storage_heading", "type": "section_heading", "label": "Storage details"},
+        {"key": "raw_fact_rows_json", "label": "Saved facts and evidence", "type": "table",
+         "columns": _memory_core_ui_table_columns(
+             ["key", "category", "value", "confidence", "evidence", "updated"],
+             ["Storage key", "Kind", "Value", "Confidence", "Sources", "Updated"],
+         ),
+         "rows": [
+             {**item, "category": known["category"]}
+             for item, known in zip(
+                 _memory_core_ui_fact_table_rows(fact_rows, max_rows=500),
+                 known_rows,
+             )
+         ],
+         "read_only": True},
+        {"key": "raw_memory_json", "label": "Read-only storage view", "type": "textarea",
+         "value": _memory_core_ui_json_text({"profile": doc, "episodes": episodes}, max_chars=22_000), "read_only": True},
+    ])
+    count_label = f"{fact_count} fact{'s' if fact_count != 1 else ''}"
+    source_label = {"identity": "Tater profile", "webui": "Web chat", "voice_core": "Voice"}.get(platform, platform)
     return {
         "id": _memory_core_ui_scope_token(scope, platform, scope_id),
-        "group": "manage_memory",
-        "title": f"Manage {name}",
-        "subtitle": f"{platform} · precise editing and privacy controls",
-        "detail": "Update one memory, forget selected facts or chapters, or remove the complete memory record.",
-        "hero_badges": [
-            {"label": f"{len(facts)} facts", "tone": "accent"},
-            {"label": f"{len(episodes)} chapters", "tone": "muted"},
-            {"label": "PRIVATE", "tone": "success"},
-        ],
-        "save_action": "memory_manage_scope",
-        "save_label": "Apply Memory Changes",
+        "group": "person_memories" if is_person else "room_memories",
+        "title": name,
+        "subtitle": f"{'Person' if is_person else 'Room'} · {count_label} · {source_label}",
+        "detail": f"Last updated {last_updated}",
+        "icon": "user" if is_person else "home",
+        "preview_layout": "memory_record",
+        "hide_core_key": True,
+        "sections": sections,
+        "popup_fields": popup_fields,
+        "settings_title": f"Manage memory for {name}",
+        "settings_label": "Edit & forget" if fact_options or episode_options else "Storage details",
+        "show_save_button": False,
+        "save_action": "memory_manage_scope" if fact_options or episode_options else "",
+        "save_label": "Apply changes",
         "remove_action": "memory_remove_doc",
-        "remove_label": "Forget Everything",
-        "remove_confirm": f"Permanently forget every fact, episode, and profile record for {name}?",
-        "sections": [
-            {
-                "label": "Current Memory",
-                "fields": [
-                    {
-                        "key": "advanced_fact_rows",
-                        "label": "Current facts",
-                        "type": "table",
-                        "columns": _memory_core_ui_table_columns(
-                            ["key", "value", "confidence", "evidence", "updated"],
-                            ["Storage Key", "Value", "Confidence", "Sources", "Updated"],
-                        ),
-                        "rows": fact_rows,
-                        "read_only": True,
-                    }
-                ],
-            },
-            {
-                "label": "Correct A Memory",
-                "inline": True,
-                "fields": [
-                    {
-                        "key": "edit_key",
-                        "label": "Memory To Correct",
-                        "type": "select",
-                        "value": "",
-                        "options": edit_options,
-                        "description": "Choose an existing memory and enter its corrected value. The old value moves to Changed Over Time.",
-                    },
-                    {
-                        "key": "edit_value",
-                        "label": "Corrected Value",
-                        "type": "textarea",
-                        "value": "",
-                        "placeholder": "Enter plain text, a number, or valid JSON for a list/object.",
-                    },
-                ],
-            },
-            {
-                "label": "Forget Selected Memories",
-                "tone": "danger",
-                "inline": True,
-                "fields": [
-                    {
-                        "key": "forget_keys",
-                        "label": "Facts To Forget",
-                        "type": "multiselect",
-                        "value": [],
-                        "options": fact_options,
-                    },
-                    {
-                        "key": "forget_episode_ids",
-                        "label": "Chapters To Forget",
-                        "type": "multiselect",
-                        "value": [],
-                        "options": episode_options,
-                    },
-                ],
-            },
-            {
-                "label": "Advanced Storage",
-                "fields": [
-                    {
-                        "key": "raw_memory_json",
-                        "label": "Read-only storage view",
-                        "type": "textarea",
-                        "value": _memory_core_ui_json_text(combined_raw, max_chars=22_000),
-                        "read_only": True,
-                    }
-                ],
-            },
-        ],
+        "remove_label": "Forget entire record",
+        "remove_confirm": f"Permanently forget every fact, chapter, and previous value for {name}?",
     }
+
+
+def _memory_core_ui_lifecycle_cards(row: Dict[str, Any], record: Dict[str, Any]) -> List[Dict[str, Any]]:
+    cards = []
+    facts = row.get("doc", {}).get("facts") or {}
+    now = time.time()
+    stale = sorted(
+        (key, fact) for key, fact in facts.items()
+        if isinstance(fact, dict) and _memory_fact_needs_review(key, fact, now=now)
+    )
+    common = {key: record[key] for key in ("id", "title", "subtitle", "icon", "hide_core_key")}
+    for key, fact in stale:
+        confirmed = _memory_core_ui_date(_format_unix_ts(fact.get("last_confirmed_at") or fact.get("updated_at")))
+        cards.append({
+            **common,
+            "id": f"review:{record['id']}:{key}",
+            "title": _memory_core_ui_pretty_key(key),
+            "subtitle": record["title"],
+            "group": "memory_review",
+            "detail": f"Last confirmation · {confirmed}",
+            "fields": [
+                {"key": "scope_token", "type": "hidden", "value": record["id"]},
+                {"key": "review_key", "type": "hidden", "value": key},
+                {"key": "review_value", "label": "Saved value", "type": "textarea", "read_only": True,
+                 "value": memory_core_value_to_text(fact.get("value"), max_chars=500)},
+            ],
+            "actions": [
+                {"action": "memory_confirm_fact", "label": "Confirm"},
+                {"action": "memory_archive_fact", "label": "Archive", "tone": "muted"},
+                {"action": "memory_forget_fact", "label": "Forget", "tone": "danger",
+                 "confirm": "Forget this fact and its previous values?"},
+            ],
+        })
+    open_items = _memory_open_loops(list(row.get("episodes") or []), max_items=2000)
+    if open_items:
+        cards.append({
+            **common, "group": "memory_commitments",
+            "fields": [
+                {"key": "commitment_id", "label": "Commitment", "type": "select", "value": "",
+                 "options": [{"value": "", "label": "Choose a commitment"}] + [
+                    {"value": item["id"], "label": _memory_clean_text(item["summary"], max_chars=180)} for item in open_items
+                 ]},
+            ],
+            "save_action": "memory_complete_commitment",
+            "save_label": "Mark complete",
+        })
+    return cards
 
 
 def _memory_core_ui_manager_payload(
@@ -7215,71 +7322,53 @@ def _memory_core_ui_manager_payload(
 ) -> Dict[str, Any]:
     user_rows = list((discovery or {}).get("users") or [])
     room_rows = list((discovery or {}).get("rooms") or [])
-    forms: List[Dict[str, Any]] = []
-    export_dir_text = str(_memory_core_ui_export_dir())
+    overview_rows = [
+        {"label": label, "value": str(int(discovery.get(key) or 0))}
+        for key, label in (
+            ("fact_count", "Facts"),
+            ("episode_count", "Chapters"),
+            ("open_loop_count", "In progress"),
+            ("history_count", "Changed over time"),
+            ("user_count", "People"),
+            ("room_count", "Rooms"),
+        )
+    ]
+    last_run = _memory_core_ui_clean_text(stats.get("last_run_text"))
+    forms = [{
+        "id": "memory:overview",
+        "group": "memory_overview",
+        "title": "Memory overview",
+        "subtitle": f"Last learning pass · {last_run}" if last_run else "Waiting for the first learning pass",
+        "hide_core_key": True,
+        "summary_rows": overview_rows,
+        "sensor_title": "Learning activity",
+        "sensor_rows": [
+            {"label": "Messages processed", "value": str(int(stats.get("processed_messages") or 0))},
+            {"label": "Records updated", "value": str(int(stats.get("updated_docs") or 0))},
+        ],
+    }]
 
-    total_facts = int(discovery.get("fact_count") or 0)
-    total_episodes = int(discovery.get("episode_count") or 0)
-    total_open = int(discovery.get("open_loop_count") or 0)
-    total_history = int(discovery.get("history_count") or 0)
-    last_run = _memory_core_ui_clean_text(stats.get("last_run_text")) or "Waiting for the first memory pass"
-    forms.append(
-        {
-            "id": "knows:overview",
-            "group": "knows_overview",
-            "title": "What Tater Knows",
-            "subtitle": "A living memory of people, places, decisions, and the little things that matter.",
-            "detail": "Tater keeps a small personal profile in view, retrieves long-tail memories only when relevant, and preserves how facts change over time.",
-            "hero_image_src": _memory_core_ui_memory_orb_data_uri(
-                "Tater Memory",
-                fact_count=total_facts,
-                episode_count=total_episodes,
-            ),
-            "hero_image_alt": "Tater's orange memory constellation",
-            "hero_badges": [
-                {"label": f"{int(discovery.get('user_count') or 0)} people", "tone": "accent"},
-                {"label": f"{total_facts} things known", "tone": "success"},
-                {"label": f"{total_episodes} chapters", "tone": "muted"},
-                {"label": f"{total_open} still open", "tone": "warning" if total_open else "good"},
-            ],
-            "summary_rows": [
-                {"label": "People", "value": str(int(discovery.get("user_count") or 0))},
-                {"label": "Rooms", "value": str(int(discovery.get("room_count") or 0))},
-                {"label": "Current Memories", "value": str(total_facts)},
-                {"label": "Meaningful Chapters", "value": str(total_episodes)},
-                {"label": "Changed Over Time", "value": str(total_history)},
-                {"label": "Last Learning Pass", "value": last_run},
-            ],
-            "sensor_title": "Memory Pulse",
-            "sensor_rows": [
-                {"label": "Current", "value": f"{total_facts} known", "meta": "Stable facts and preferences"},
-                {"label": "Episodic", "value": f"{total_episodes} chapters", "meta": "Decisions, outcomes, and moments"},
-                {"label": "Working", "value": f"{total_open} open", "meta": "Projects and commitments still in progress"},
-                {"label": "Temporal", "value": f"{total_history} changed", "meta": "Previous truths kept in context"},
-            ],
-            "fields_popup": False,
-            "sections_in_dropdown": False,
-        }
-    )
-
-    for row in user_rows:
-        card = _memory_core_ui_friendly_card(row, scope="user")
-        if card:
-            forms.append(card)
-    for row in room_rows:
-        card = _memory_core_ui_friendly_card(row, scope="room")
-        if card:
-            forms.append(card)
+    records = []
+    for scope, rows in (("user", user_rows), ("room", room_rows)):
+        for row in rows:
+            card = _memory_core_ui_record_card(row, scope=scope)
+            if card:
+                records.append(card)
+                forms.extend(_memory_core_ui_lifecycle_cards(row, card))
+    records.sort(key=lambda card: (card["group"] == "room_memories", card["title"].casefold()))
+    forms.extend(records)
+    # Grouped collections currently match one group per item. Share the same
+    # action ID and fields across filtered and unfiltered copies of each record.
+    forms.extend({**record, "group": "all_memories"} for record in records)
 
     people_options = _people_person_options(redis_client)
-    people_available = len(people_options) > 1
-    if people_available:
+    if len(people_options) > 1:
         for row in user_rows[:120]:
             platform = _memory_core_ui_clean_text(row.get("platform")) or "unknown"
             scope_id = _memory_core_ui_clean_text(row.get("user_id"))
-            if not scope_id or platform == "identity":
+            if not scope_id or platform.lower() == "identity":
                 continue
-            name = _memory_core_ui_clean_text(row.get("user_name") or scope_id or "unknown")
+            name = _memory_core_ui_clean_text(row.get("user_name")) or scope_id
             linked = _people_alias_resolution(
                 redis_obj=redis_client,
                 platform=platform,
@@ -7287,54 +7376,27 @@ def _memory_core_ui_manager_payload(
                 display_name=name,
             )
             linked_person_id = _as_text(linked.get("person_id")).strip()
-            linked_person_name = _as_text(linked.get("person_name")).strip()
-            forms.append(
-                {
-                    "id": f"manage:link:{_memory_core_ui_token(platform, scope_id)}",
-                    "title": f"Recognize {name} Everywhere",
-                    "group": "manage_people",
-                    "subtitle": f"{platform} · " + (f"linked to {linked_person_name}" if linked_person_id else "not linked yet"),
-                    "detail": "People links let Tater carry one person's memory naturally across voice, WebUI, Discord, and other portals.",
-                    "hero_badges": [
-                        {"label": "LINKED" if linked_person_id else "UNLINKED", "tone": "success" if linked_person_id else "warning"},
-                        {"label": platform.upper(), "tone": "accent"},
-                    ],
-                    "save_action": "memory_link_person",
-                    "save_label": "Save Identity Link",
-                    "fields": [
-                        {"key": "scope_token", "label": "Scope", "type": "hidden", "value": _memory_core_ui_scope_token("user", platform, scope_id)},
-                        {
-                            "key": "person_id",
-                            "label": "Master Person",
-                            "type": "select",
-                            "value": linked_person_id,
-                            "options": people_options,
-                        },
-                        {"key": "alias_label", "label": "Name On This Portal", "type": "text", "value": name},
-                        {"key": "merge_existing_doc", "label": "Bring Existing Memories Together", "type": "checkbox", "value": True},
-                        {"key": "delete_source_doc", "label": "Remove The Old Separate Copy", "type": "checkbox", "value": False},
-                    ],
-                }
-            )
-    else:
-        forms.append(
-            {
-                "id": "manage:people:empty",
-                "title": "People Links",
+            linked_person_name = _as_text(linked.get("person_name")).strip() or linked_person_id
+            forms.append({
+                "id": f"manage:link:{_memory_core_ui_token(platform, scope_id)}",
+                "title": name,
                 "group": "manage_people",
-                "subtitle": "Create a person in Settings > People to carry one memory across portals.",
-                "hero_badges": [{"label": "READY WHEN YOU ARE", "tone": "muted"}],
-            }
-        )
-
-    for row in user_rows:
-        card = _memory_core_ui_advanced_card(row, scope="user")
-        if card:
-            forms.append(card)
-    for row in room_rows:
-        card = _memory_core_ui_advanced_card(row, scope="room")
-        if card:
-            forms.append(card)
+                "subtitle": f"{platform} · " + (f"Linked to {linked_person_name}" if linked_person_id else "Unlinked"),
+                "detail": "Link this identity to a person so Tater can recall their memories across portals.",
+                "hide_core_key": True,
+                "save_action": "memory_link_person",
+                "save_label": "Save link",
+                "fields": [
+                    {"key": "scope_token", "type": "hidden", "value": _memory_core_ui_scope_token("user", platform, scope_id)},
+                    {"key": "person_id", "label": "Person in Tater", "type": "select", "value": linked_person_id, "options": people_options},
+                    {"key": "alias_label", "label": "Name on this portal", "type": "text", "value": name},
+                    {"key": "merge_existing_doc", "label": "Merge existing memories", "type": "checkbox", "value": True},
+                    {"key": "delete_source_doc", "label": "Remove the separate copy after linking", "type": "checkbox", "value": False},
+                ],
+            })
+        people_empty = "Portal identities appear here after Tater saves memories for them."
+    else:
+        people_empty = "Create a person in Settings → People & accounts to link a portal identity."
 
     recall_options = [{"value": "", "label": "Choose a person or room"}]
     for row in user_rows:
@@ -7346,100 +7408,116 @@ def _memory_core_ui_manager_payload(
         if doc_key:
             recall_options.append({"value": doc_key, "label": f"Room · {_memory_core_ui_clean_text(row.get('room_name') or row.get('room_id'))}"})
     last_tool = redis_client.hgetall(_MEMORY_CORE_UI_LAST_TOOL_HASH) or {}
-    last_tool_message = _memory_core_ui_clean_text(last_tool.get("message")) or "No memory tool has run yet."
-    forms.append(
+    last_action = _memory_core_ui_clean_text(last_tool.get("action"))
+    last_message = _memory_core_ui_clean_text(last_tool.get("message"))
+    export_dir = str(_memory_core_ui_export_dir())
+    export_options = [
+        {"value": "export_report_pdf", "label": "Memory report (PDF)"},
+        {"value": "export_report_txt", "label": "Memory report (TXT)"},
+        {"value": "export_backup_json", "label": "Complete backup (JSON)"},
+    ]
+
+    tool_forms = [
         {
-            "id": "manage:system",
-            "title": "Search, Backup & Privacy",
-            "group": "manage_system",
-            "subtitle": "Recall testing, portable backups, and destructive controls live together here.",
-            "detail": last_tool_message,
-            "hero_badges": [
-                {"label": "PRIVATE", "tone": "success"},
-                {"label": "EXPORTABLE", "tone": "accent"},
-                {"label": "USER CONTROLLED", "tone": "muted"},
+            "id": "memory:recall",
+            "group": "memory_recall",
+            "title": "Test memory recall",
+            "detail": "Check what Tater can recall for a person or room.",
+            "save_label": "Test recall",
+            "fields": [
+                {"key": "tool_action", "type": "hidden", "value": "recall_memory"},
+                {"key": "recall_target", "label": "Person or room", "type": "select", "value": "", "options": recall_options},
+                {"key": "recall_query", "label": "What should Tater remember?", "type": "text", "value": "", "placeholder": "What did we decide about the garden?"},
+                {"key": "recall_include_history", "label": "Include previous values", "type": "checkbox", "value": False},
             ],
-            "save_action": "memory_run_tool",
-            "save_label": "Run Selected Action",
-            "sections": [
-                {
-                    "label": "Action",
-                    "fields": [
-                        {
-                            "key": "tool_action",
-                            "label": "What Would You Like To Do?",
-                            "type": "select",
-                            "value": "recall_memory",
-                            "options": [
-                                {"value": "recall_memory", "label": "Test Memory Recall"},
-                                {"value": "export_report_pdf", "label": "Export Friendly Report (PDF)"},
-                                {"value": "export_report_txt", "label": "Export Friendly Report (TXT)"},
-                                {"value": "export_backup_json", "label": "Export Complete Backup (JSON)"},
-                                {"value": "import_backup_json", "label": "Import Complete Backup (JSON)"},
-                                {"value": "wipe_all_memory", "label": "Wipe All Memory Data"},
-                            ],
-                            "description": f"Exports are saved under {export_dir_text}",
-                        }
-                    ],
-                },
-                {
-                    "label": "Recall Test",
-                    "inline": True,
-                    "fields": [
-                        {"key": "recall_target", "label": "Whose Memory?", "type": "select", "value": "", "options": recall_options},
-                        {"key": "recall_query", "label": "What Should Tater Remember?", "type": "text", "value": "", "placeholder": "What did we decide about prompt caching?"},
-                        {"key": "recall_include_history", "label": "Include Changed Memories", "type": "checkbox", "value": True},
-                    ],
-                },
-                {
-                    "label": "Import Options",
-                    "fields": [
-                        {"key": "import_backup_path", "label": "Backup File Path", "type": "text", "value": "", "placeholder": "agent_lab/memory_core_exports/memory_backup_YYYYMMDD_HHMMSS.json"},
-                        {"key": "import_backup_json", "label": "Or Paste Backup JSON", "type": "textarea", "value": ""},
-                        {"key": "replace_existing", "label": "Replace Existing Memory", "type": "checkbox", "value": False},
-                        {"key": "restore_settings", "label": "Restore Memory Settings", "type": "checkbox", "value": True},
-                    ],
-                },
-                {
-                    "label": "Danger Zone",
-                    "tone": "danger",
-                    "fields": [
-                        {"key": "confirm_text", "label": "Type WIPE To Erase Everything", "type": "text", "value": "", "placeholder": "WIPE"}
-                    ],
-                },
+            "tool_actions": {"recall_memory"},
+        },
+        {
+            "id": "memory:export",
+            "group": "memory_export",
+            "title": "Export memory",
+            "detail": "Reports are readable copies. A JSON backup can be restored in Tater.",
+            "save_label": "Export to Tater host",
+            "fields": [
+                {"key": "tool_action", "label": "Export type", "type": "select", "value": "export_report_pdf",
+                 "options": export_options, "description": f"Files are saved on the Tater host in {export_dir}."},
             ],
-        }
-    )
+            "tool_actions": {option["value"] for option in export_options},
+        },
+        {
+            "id": "memory:restore",
+            "group": "memory_restore",
+            "title": "Restore memory backup",
+            "detail": "Enter a backup path on the Tater host or paste the backup JSON.",
+            "save_label": "Restore backup",
+            "fields": [
+                {"key": "tool_action", "type": "hidden", "value": "import_backup_json"},
+                {"key": "import_backup_path", "label": "Backup path on Tater host", "type": "text", "value": "",
+                 "placeholder": "agent_lab/memory_core_exports/memory_backup_YYYYMMDD_HHMMSS.json"},
+                {"key": "import_backup_json", "label": "Or paste backup JSON", "type": "textarea", "value": ""},
+                {"key": "replace_existing", "label": "Replace existing memory", "type": "checkbox", "value": False},
+                {"key": "restore_settings", "label": "Restore memory settings", "type": "checkbox", "value": True},
+            ],
+            "tool_actions": {"import_backup_json"},
+        },
+        {
+            "id": "memory:erase",
+            "group": "memory_erase",
+            "title": "Erase all memory",
+            "detail": "This permanently deletes person and room memories. Learning resumes with new chat messages.",
+            "save_label": "Erase all memory",
+            "fields": [
+                {"key": "tool_action", "type": "hidden", "value": "wipe_all_memory"},
+                {"key": "confirm_text", "label": "Type WIPE to confirm", "type": "text", "value": "", "placeholder": "WIPE"},
+            ],
+            "tool_actions": {"wipe_all_memory"},
+        },
+    ]
+    for form in tool_forms:
+        tool_actions = form.pop("tool_actions")
+        form["hide_core_key"] = True
+        form["save_action"] = "memory_run_tool"
+        if last_action in tool_actions and last_message:
+            form["fields"].append({
+                "key": "last_result", "label": "Last result", "type": "textarea",
+                "value": last_message, "read_only": True, "full_width": True,
+            })
+
+    forms.extend(tool_forms)
 
     return {
         "kind": "settings_manager",
-        "title": "Tater Memory",
+        "title": "Memory Core",
+        "workspace": CORE_WORKSPACE,
         "empty_message": "Tater has not learned anything here yet.",
         "default_tab": "knows",
         "manager_tabs": [
-            {
-                "key": "knows",
-                "label": "Knows",
-                "source": "grouped_items",
-                "groups": [
-                    {"key": "overview", "label": "Memory Home", "item_group": "knows_overview"},
-                    {"key": "people", "label": "People", "item_group": "knows_people", "selector": True, "selector_label": "Choose A Person", "empty_message": "No person memories yet."},
-                    {"key": "rooms", "label": "Rooms", "item_group": "knows_rooms", "selector": True, "selector_label": "Choose A Room", "empty_message": "No room memories yet."},
-                ],
-            },
-            {
-                "key": "manage",
-                "label": "Manage",
-                "source": "grouped_items",
-                "groups": [
-                    {"key": "people", "label": "Recognize People", "item_group": "manage_people", "selector": True, "selector_label": "Choose A Portal Identity"},
-                    {"key": "memory", "label": "Edit & Forget", "item_group": "manage_memory", "selector": True, "selector_label": "Choose A Memory Record"},
-                    {"key": "system", "label": "Search, Backup & Privacy", "item_group": "manage_system"},
-                ],
-            },
+            {"key": "knows", "label": "Saved memories", "source": "grouped_items", "group_navigation": "list",
+             "group_label": "Memory scope", "groups": [
+                {"key": "all_memories", "label": "All", "item_group": "all_memories", "selector": True,
+                 "selector_label": "Find a person or room", "empty_message": "No saved memories yet."},
+                {"key": "person_memories", "label": "People", "item_group": "person_memories", "selector": True,
+                 "selector_label": "Find a person", "empty_message": "No person memories yet."},
+                {"key": "room_memories", "label": "Rooms", "item_group": "room_memories", "selector": True,
+                 "selector_label": "Find a room", "empty_message": "No room memories yet."},
+            ]},
+            {"key": "overview", "label": "Overview", "source": "grouped_items", "groups": [
+                {"key": "overview_summary", "label": "At a glance", "item_group": "memory_overview", "selector": False},
+                {"key": "needs_review", "label": "Needs review", "item_group": "memory_review", "selector": True,
+                 "empty_message": "No changeable facts need review."},
+                {"key": "commitments", "label": "Commitments", "item_group": "memory_commitments", "selector": True,
+                 "empty_message": "No open commitments."},
+            ]},
+            {"key": "people", "label": "People links", "source": "items", "item_group": "manage_people",
+             "selector": True, "selector_label": "Find a portal identity", "empty_message": people_empty},
+            {"key": "tools", "label": "Tools & privacy", "source": "grouped_items", "group_navigation": "sidebar",
+             "group_label": "Memory tools", "groups": [
+                {"key": "memory_recall", "label": "Test recall", "item_group": "memory_recall", "selector": False},
+                {"key": "memory_export", "label": "Export", "item_group": "memory_export", "selector": False},
+                {"key": "memory_restore", "label": "Restore backup", "item_group": "memory_restore", "selector": False},
+                {"key": "memory_erase", "label": "Erase all memory", "item_group": "memory_erase", "selector": False},
+            ]},
         ],
-        "item_fields_dropdown": False,
-        "item_fields_dropdown_label": "Memory Details",
         "item_forms": forms,
     }
 
@@ -7454,7 +7532,7 @@ def _memory_core_ui_run_tool_action(
     confirm_text: Any,
     recall_target: Any = "",
     recall_query: Any = "",
-    recall_include_history: Any = True,
+    recall_include_history: Any = False,
 ) -> str:
     action_name = _memory_core_ui_clean_text(tool_action).lower()
     if not action_name:
@@ -7478,7 +7556,7 @@ def _memory_core_ui_run_tool_action(
             owner_doc_key=owner_doc_key,
             query_text=query_text,
             max_items=_as_int(settings.get("recall_max_items"), 12, min_value=1, max_value=50),
-            include_history=_as_bool(recall_include_history, True),
+            include_history=_as_bool(recall_include_history, False),
         )
         if not results:
             message = f'No matching memory was found for “{query_text}”.'
@@ -7620,9 +7698,26 @@ def _memory_core_ui_run_tool_action(
     raise ValueError(f"Unknown tool action: {action_name}")
 
 
+_MEMORY_EDIT_ACTIONS = {
+    "memory_manage_scope", "memory_forget_keys", "memory_remove_doc", "memory_link_person",
+    "memory_confirm_fact", "memory_archive_fact", "memory_forget_fact", "memory_complete_commitment",
+}
+
+
 def handle_htmlui_tab_action(*, action: str, payload: Dict[str, Any], redis_client=None, **_kwargs) -> Dict[str, Any]:
-    redis_obj = globals()["redis_client"]
-    del redis_client
+    action_name = _memory_core_ui_clean_text(action).lower()
+    if action_name not in _MEMORY_EDIT_ACTIONS:
+        return _handle_memory_tab_action(action=action_name, payload=payload)
+    if not _MEMORY_TASK_LOCK.acquire(blocking=False):
+        raise ValueError("Memory learning is running. Try saving again when it finishes.")
+    try:
+        return _handle_memory_tab_action(action=action_name, payload=payload)
+    finally:
+        _MEMORY_TASK_LOCK.release()
+
+
+def _handle_memory_tab_action(*, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    redis_obj = redis_client
     body = payload if isinstance(payload, dict) else {}
     values = body.get("values") if isinstance(body.get("values"), dict) else {}
     action_name = _memory_core_ui_clean_text(action).lower()
@@ -7642,8 +7737,40 @@ def handle_htmlui_tab_action(*, action: str, payload: Dict[str, Any], redis_clie
             confirm_text=_value("confirm_text"),
             recall_target=_value("recall_target"),
             recall_query=_value("recall_query"),
-            recall_include_history=_value("recall_include_history", True),
+            recall_include_history=_value("recall_include_history", False),
         )
+        return {"ok": True, "message": message}
+
+    if action_name in {"memory_confirm_fact", "memory_archive_fact", "memory_forget_fact", "memory_complete_commitment"}:
+        scope, platform, scope_id = _memory_core_ui_parse_scope_token(_value("scope_token") or _value("id"))
+        doc_key = _memory_core_resolve_doc_key(scope, platform, scope_id)
+        if not doc_key:
+            raise ValueError("Invalid memory scope target.")
+        if action_name == "memory_complete_commitment":
+            episode_id = _memory_core_ui_clean_text(_value("commitment_id"))
+            if not episode_id or not _memory_complete_episodes(redis_obj, doc_key, {episode_id}):
+                raise ValueError("Choose an open commitment to complete.")
+            return {"ok": True, "message": "Commitment marked complete."}
+
+        key = normalize_fact_key(_value("review_key"))
+        now = time.time()
+        doc = load_memory_core_doc(redis_obj, doc_key, now=now)
+        fact = doc["facts"].get(key)
+        if not isinstance(fact, dict):
+            raise ValueError("Choose a saved memory to review.")
+        if action_name == "memory_confirm_fact":
+            fact["last_confirmed_at"] = now
+            doc["last_updated"] = now
+            message = "Memory confirmed."
+        elif action_name == "memory_archive_fact":
+            if _temporary_fact_expiry(fact):
+                raise ValueError("Temporary memories can expire or be forgotten.")
+            retire_fact_keys(doc, [key], reason="archived", now=now)
+            message = "Memory moved to history."
+        else:
+            forget_memory_core_fact_keys(doc, [key])
+            message = "Memory forgotten."
+        save_memory_core_doc(redis_obj, doc_key, doc, now=now)
         return {"ok": True, "message": message}
 
     if action_name == "memory_manage_scope":
@@ -7656,14 +7783,26 @@ def handle_htmlui_tab_action(*, action: str, payload: Dict[str, Any], redis_clie
         edit_value_text = _memory_core_ui_clean_text(_value("edit_value"))
         forget_keys = _memory_core_ui_split_keys(_value("forget_keys"))
         forget_episode_ids = _memory_core_ui_split_keys(_value("forget_episode_ids"))
-        if not edit_key and not forget_keys and not forget_episode_ids:
-            raise ValueError("Choose a memory to correct or at least one item to forget.")
+        expiry_key_raw = _memory_core_ui_clean_text(_value("expiry_key"))
+        expiry_key = normalize_fact_key(expiry_key_raw)
+        expires_on = _memory_core_ui_clean_text(_value("expires_on"))
+        if not edit_key and not forget_keys and not forget_episode_ids and not expiry_key_raw:
+            raise ValueError("Choose a memory to correct, forget, or set an expiration date for.")
 
         doc = load_memory_core_doc(redis_obj, doc_key)
         facts = doc.get("facts") if isinstance(doc.get("facts"), dict) else {}
         corrected = 0
         deleted_facts = 0
         deleted_episodes = 0
+        deadline = _memory_expiration_date(expires_on)
+        expiry_message = ""
+        if expiry_key_raw:
+            if expiry_key not in facts or expiry_key == "user_wants_you_to_remember":
+                raise ValueError("Choose a memory that can have an expiration date.")
+            if expires_on and (not deadline or deadline <= time.time()):
+                raise ValueError("Enter a future date in YYYY-MM-DD format.")
+            if expiry_key in forget_keys:
+                raise ValueError("Choose either to forget the selected memory or set its expiration date.")
 
         if edit_key:
             if not edit_value_text:
@@ -7693,12 +7832,23 @@ def handle_htmlui_tab_action(*, action: str, payload: Dict[str, Any], redis_clie
             )
             corrected = 1 if changed else 0
 
+        if expiry_key:
+            fact = facts[expiry_key]
+            fact["expires_at"] = deadline or None
+            if deadline:
+                fact["retention"] = "temporary"
+                expiry_message = f"set expiration for {expires_on}"
+            else:
+                fact.pop("retention", None)
+                expiry_message = "cleared the expiration date"
+            doc["last_updated"] = time.time()
+
         if forget_keys:
             deleted_facts = int(forget_memory_core_fact_keys(doc, forget_keys) or 0)
         if forget_episode_ids:
             deleted_episodes = _memory_delete_episodes(redis_obj, doc_key, forget_episode_ids)
 
-        if corrected or deleted_facts:
+        if corrected or deleted_facts or expiry_message:
             save_memory_core_doc(redis_obj, doc_key, doc, now=time.time())
             if scope == "user":
                 _memory_profile_card(
@@ -7713,6 +7863,8 @@ def handle_htmlui_tab_action(*, action: str, payload: Dict[str, Any], redis_clie
             changes.append("corrected 1 memory")
         elif edit_key:
             changes.append("confirmed the existing memory")
+        if expiry_message:
+            changes.append(expiry_message)
         if deleted_facts:
             changes.append(f"forgot {deleted_facts} fact{'s' if deleted_facts != 1 else ''}")
         if deleted_episodes:
@@ -8108,7 +8260,13 @@ def _hydra_memory_relevant_episodes(
     selected: List[Dict[str, Any]] = []
     seen: set[str] = set()
     if include_open_loops:
-        for episode in _memory_open_loops(episodes, max_items=min(3, max_items)):
+        recent_cutoff = time.time() - 30 * 86_400
+        eligible = [
+            item for item in episodes
+            if _as_float(item.get("updated_at"), _as_float(item.get("occurred_at"), 0.0)) >= recent_cutoff
+            or _hydra_memory_episode_relevance_score(item, query_tokens) > 0
+        ]
+        for episode in _memory_open_loops(eligible, max_items=min(3, max_items)):
             episode_id = _as_text(episode.get("id")).strip()
             if episode_id and episode_id not in seen:
                 selected.append(episode)
@@ -8145,8 +8303,16 @@ def _hydra_memory_context_items(
     query_text: str = "",
 ) -> List[Dict[str, Any]]:
     item_limit = max(1, int(max_items))
+    now = time.time()
+    current = {
+        **doc,
+        "facts": {
+            key: fact for key, fact in (doc.get("facts") or {}).items()
+            if isinstance(fact, dict) and not _memory_fact_needs_review(key, fact, now=now)
+        },
+    }
     baseline = summarize_memory_core_doc(
-        doc,
+        current,
         max_items=item_limit,
         min_confidence=min_confidence,
     )
@@ -8156,7 +8322,7 @@ def _hydra_memory_context_items(
 
     candidate_limit = max(item_limit, min(_HYDRA_MEMORY_RELEVANCE_CANDIDATE_CAP, item_limit * 10))
     candidates = summarize_memory_core_doc(
-        doc,
+        current,
         max_items=candidate_limit,
         min_confidence=min_confidence,
     )
@@ -8790,7 +8956,7 @@ def _hydra_memory_episode_summary(items: List[Dict[str, Any]], *, max_chars: int
             except Exception:
                 date_label = ""
         status = _as_text(item.get("status")).strip().lower()
-        suffix = f" ({status})" if status == "open" else ""
+        suffix = f" ({status})" if status == "open" or status in _CLOSED_EPISODE_STATUSES else ""
         prefix = f"{date_label}: " if date_label else ""
         lines.append(f"- {prefix}{summary}{suffix}")
     return "\n".join(lines).strip()
@@ -8824,6 +8990,7 @@ def _hydra_memory_search_doc(
         return 0
     scored: List[Tuple[int, float, float, Dict[str, Any]]] = []
     facts = doc.get("facts") if isinstance(doc.get("facts"), dict) else {}
+    now = time.time()
     for key, fact in facts.items():
         if not isinstance(fact, dict):
             continue
@@ -8838,9 +9005,11 @@ def _hydra_memory_search_doc(
             "value": fact.get("value"),
             "valid_from": _as_float(fact.get("valid_from"), _as_float(fact.get("updated_at"), 0.0), min_value=0.0),
             "last_confirmed_at": _as_float(fact.get("last_confirmed_at"), _as_float(fact.get("updated_at"), 0.0), min_value=0.0),
+            "needs_review": _memory_fact_needs_review(key, fact, now=now),
             "why_remembered": list(_coerce_evidence(fact.get("evidence"))),
         }
-        scored.append((score + feedback_boost(result["id"]), _as_float(fact.get("confidence"), 0.0), _as_float(fact.get("updated_at"), 0.0), result))
+        freshness_penalty = 4 if result["needs_review"] else 0
+        scored.append((score + feedback_boost(result["id"]) - freshness_penalty, _as_float(fact.get("confidence"), 0.0), _as_float(fact.get("updated_at"), 0.0), result))
 
     if include_history:
         retired = doc.get("retired_facts") if isinstance(doc.get("retired_facts"), list) else []
@@ -8905,7 +9074,7 @@ async def _hydra_memory_recall(
         min_value=1,
         max_value=50,
     )
-    include_history = _as_bool(args.get("include_history") if isinstance(args, dict) else None, True)
+    include_history = _as_bool(args.get("include_history") if isinstance(args, dict) else None, False)
     target = _hydra_user_target(
         args=args,
         platform=platform,
@@ -9300,7 +9469,7 @@ async def _hydra_memory_remove(
 
     remaining_facts = doc.get("facts") if isinstance(doc.get("facts"), dict) else {}
     remaining_retired = doc.get("retired_facts") if isinstance(doc.get("retired_facts"), list) else []
-    if remaining_facts or remaining_retired:
+    if remaining_facts or remaining_retired or doc.get("forgotten_keys"):
         save_memory_doc(redis_obj, redis_key, doc, now=time.time())
     else:
         redis_obj.delete(redis_key)
@@ -9348,8 +9517,8 @@ def get_hydra_kernel_tools(*, platform: str = "", **_kwargs) -> List[Dict[str, A
         },
         {
             "id": "memory_recall",
-            "description": "Search the current user's facts, meaningful past episodes, open commitments, and superseded history on demand without guessing.",
-            "usage": '{"function":"memory_recall","arguments":{"query":"<what to remember or search for>","include_history":true}}',
+            "description": "Search the current user's saved facts, meaningful episodes, and commitments. Set include_history to true only when the question asks about superseded facts, previous values, or how a fact changed.",
+            "usage": '{"function":"memory_recall","arguments":{"query":"<what to remember or search for>"}}',
         },
     ]
 

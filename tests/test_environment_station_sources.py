@@ -150,6 +150,12 @@ class EnvironmentStationSourcesTests(unittest.TestCase):
         self.assertEqual(picker["save_action"], "environment_save_settings")
         self.assertEqual([row["value"] for row in picker["fields"][0]["options"]], ["weather_api", "wunderground"])
         self.assertEqual(items["forecast:weather_api"]["run_action"], "environment_poll_forecast")
+        daily_field = items["forecast:weather_api"]["sections"][0]["fields"][0]
+        self.assertEqual(daily_field["presentation"], "weather_days")
+        self.assertEqual(daily_field["rows"][0]["day"], "Sun")
+        self.assertEqual(daily_field["rows"][0]["date"], "2026-12-13")
+        self.assertIn("wind", {column["key"] for column in daily_field["columns"]})
+        self.assertTrue(ui["workspace"]["screens"]["trends"]["compact_list"])
         details = items["forecast:weatherapi_details"]
         self.assertEqual({field["key"] for section in details["sections"] for field in section["fields"]}, {
             "weatherapi_hourly_forecast", "weatherapi_air_quality", "weatherapi_alerts",
@@ -202,6 +208,17 @@ class EnvironmentStationSourcesTests(unittest.TestCase):
         items = {item["id"]: item for item in payload["ui"]["item_forms"]}
         self.assertFalse(items["overview:room_preview"]["fields"][0]["rows"])
         self.assertTrue(items["overview:areas"]["sections"][0]["fields"][0]["rows"])
+
+        self.assertEqual(payload["ui"]["workspace"], core.CORE_WORKSPACE)
+        self.assertFalse(payload["ui"].get("stats_refresh_button"))
+        preview = items["overview:forecast_preview"]["fields"][0]
+        self.assertEqual(preview["columns"][0], {"key": "day", "label": "Day"})
+
+        with patch.object(core, "_load_provider_snapshots", return_value={"wunderground": snapshots["wunderground"]}):
+            station_payload = core.get_htmlui_tab_data(redis_client=self.client)
+        station_stats = {row["label"]: row["value"] for row in station_payload["stats"]}
+        self.assertEqual(station_stats["Condition"], "Station readings")
+        self.assertEqual(station_stats["Outdoor Temp"], "52 F")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from email.header import decode_header
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 from html import unescape
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,7 +29,7 @@ except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
 from notify import core_notifier_platforms, dispatch_notification, notifier_destination_catalog
 from tateros import integration_store as integration_store_module
 
-__version__ = "1.0.60"
+__version__ = "1.0.62"
 
 load_dotenv()
 
@@ -106,62 +106,24 @@ CORE_WEBUI_TAB = {
 }
 
 # Optional presentation metadata for Tater’s shared core workspace renderer.
-CORE_WORKSPACE = {'schema': 1,
- 'icon': 'calendar',
- 'description': 'Your agenda, accounts, deliveries, and reminders.',
- 'default_tab': 'calendar',
- 'tab_labels': {'calendar': 'Agenda'},
- 'views': {'calendar': 'agenda',
-           'overview': 'overview',
-           'accounts': 'list',
-           'cleanup': 'list',
-           'settings': 'stack',
-           'notifications': 'stack',
-           'prompt': 'stack'},
- 'agenda_fields': ['calendar_today_table', 'calendar_week_table'],
- 'field_groups': [{'label': 'Account',
-                   'terms': ['account',
-                             'email',
-                             'host',
-                             'username',
-                             'password',
-                             'port',
-                             'ssl',
-                             'tls',
-                             'calendar',
-                             'person']},
-                  {'label': 'Notifications',
-                   'terms': ['notify',
-                             'notification',
-                             'destination',
-                             'route',
-                             'portal',
-                             'speech',
-                             'voice']},
-                  {'label': 'Options', 'terms': ['interval', 'scan', 'enabled', 'prompt']}],
- 'screens': {'calendar': {'layout': 'agenda',
-                          'label': 'Your agenda',
-                          'icon': 'calendar',
-                          'context_label': 'Today at a glance'},
-             'overview': {'layout': 'insights',
-                          'label': 'Your overview',
-                          'icon': 'calendar',
-                          'context_label': 'Personal context'},
-             'accounts': {'layout': 'accounts',
-                          'label': 'Connected accounts',
-                          'icon': 'people',
-                          'unit': 'accounts'},
-             'cleanup': {'layout': 'memories',
-                         'label': 'Review & cleanup',
-                         'icon': 'file',
-                         'unit': 'records'}},
- 'preview_fields': ['email_address',
-                    'provider',
-                    'calendar_enabled',
-                    'calendar_source',
-                    'person_id',
-                    'mailbox'],
- 'edit_label': 'Edit account'}
+CORE_WORKSPACE = {
+    "schema": 1,
+    "icon": "calendar",
+    "description": "Your calendar, inbox updates, and follow-ups.",
+    "default_tab": "calendar",
+    "compact_header": True,
+    "field_groups": [],
+    "agenda_fields": ["calendar_today_table", "calendar_week_table"],
+    "screens": {
+        "calendar": {"layout": "agenda", "label": "Your agenda", "icon": "calendar"},
+        "current": {"layout": "accounts", "label": "Connected accounts", "icon": "users", "unit": "accounts",
+                    "compact_list": True, "search_placeholder": "Find an account…"},
+        "cleanup": {"layout": "memories", "label": "Review & cleanup", "icon": "file", "unit": "records"},
+        "diagnostics": {"layout": "stack", "label": "Scan activity", "icon": "activity"},
+    },
+    "preview_fields": ["provider", "mailbox"],
+    "edit_label": "Edit account",
+}
 CORE_WEBUI_TAB["workspace"] = CORE_WORKSPACE
 
 
@@ -370,10 +332,16 @@ def _safe_url_label(value: Any) -> str:
         parsed = urlparse(url)
     except Exception:
         parsed = None
-    if parsed is not None and parsed.scheme and parsed.netloc:
-        suffix = "/..." if _text(parsed.path).strip("/") else "/"
-        return f"{parsed.scheme}://{parsed.netloc}{suffix}"
-    return _clean_text_blob(url, max_chars=90)
+    if parsed is not None and parsed.scheme and parsed.hostname:
+        return f"{parsed.scheme}://{parsed.hostname}"
+    return "Calendar server"
+
+
+def _calendar_display_name(value: Any, *, fallback: str = "Connected calendar") -> str:
+    name = _text(value)
+    if not name or re.search(r"(?i)(?:https?|webcals?)://", name):
+        return fallback
+    return name
 
 
 _PEOPLE_API_MODULE: Any = None
@@ -770,8 +738,11 @@ def _parse_email_date(header_value: Any) -> float:
     return dt.timestamp()
 
 
-def _stable_message_id(*, account_id: str, uid: int, message_id: str, subject: str) -> str:
-    base = _text(message_id) or f"{uid}:{_text(subject)}"
+def _stable_message_id(*, account_id: str, uid: int, message_id: str, subject: str, message_scope: str = "") -> str:
+    fallback = f"{uid}:{_text(subject)}"
+    if message_scope:
+        fallback = f"{message_scope}:{fallback}"
+    base = _text(message_id) or fallback
     digest = hashlib.sha1(base.encode("utf-8", errors="ignore")).hexdigest()[:20]
     return f"{account_id}:{digest}"
 
@@ -806,6 +777,20 @@ def _profile_key(profile_id: str) -> str:
 
 def _cursor_key(account_id: str) -> str:
     return f"{_PERSONAL_CURSOR_PREFIX}:{_slug(account_id)}"
+
+
+def _mail_checkpoint(raw: Any) -> Dict[str, Any]:
+    try:
+        value = json.loads(_text(raw))
+    except (TypeError, ValueError):
+        value = raw
+    state = value if isinstance(value, dict) else {"uid": value}
+    return {
+        "uid": _as_int(state.get("uid"), 0, minimum=0),
+        "mailbox": _text(state.get("mailbox")),
+        "uidvalidity": _as_int(state.get("uidvalidity"), 0, minimum=0),
+        "message_scope": _text(state.get("message_scope")),
+    }
 
 
 def _processed_key(account_id: str) -> str:
@@ -1575,6 +1560,15 @@ def _person_id_from_account_values(values: Dict[str, Any]) -> Tuple[str, str]:
     return person_id, person_name
 
 
+def _prompt_context_limits(values: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, str]:
+    limits = {"prompt_upcoming_days": (45, 365), "prompt_upcoming_limit": (8, 50)}
+    return {
+        key: str(_as_int(values[key], _as_int(current.get(key), default, minimum=1, maximum=maximum), minimum=1, maximum=maximum))
+        for key, (default, maximum) in limits.items()
+        if key in values
+    }
+
+
 def _save_personal_scan_settings(values: Dict[str, Any]) -> Dict[str, Any]:
     current = _load_settings()
     mapping = {
@@ -1586,9 +1580,8 @@ def _save_personal_scan_settings(values: Dict[str, Any]) -> Dict[str, Any]:
         "max_spending_entries": str(_as_int(values.get("max_spending_entries"), _as_int(current.get("max_spending_entries"), 600, minimum=20, maximum=5000), minimum=20, maximum=5000)),
         "max_note_entries": str(_as_int(values.get("max_note_entries"), _as_int(current.get("max_note_entries"), 300, minimum=20, maximum=3000), minimum=20, maximum=3000)),
         "max_event_entries": str(_as_int(values.get("max_event_entries"), _as_int(current.get("max_event_entries"), 260, minimum=20, maximum=2000), minimum=20, maximum=2000)),
-        "prompt_upcoming_days": str(_as_int(values.get("prompt_upcoming_days"), _as_int(current.get("prompt_upcoming_days"), 45, minimum=1, maximum=365), minimum=1, maximum=365)),
-        "prompt_upcoming_limit": str(_as_int(values.get("prompt_upcoming_limit"), _as_int(current.get("prompt_upcoming_limit"), 8, minimum=1, maximum=50), minimum=1, maximum=50)),
     }
+    mapping.update(_prompt_context_limits(values, current))
     redis_client.hset(_PERSONAL_SETTINGS_KEY, mapping=mapping)
     return {"ok": True, "settings": _load_settings(), "changed": sorted(mapping.keys())}
 
@@ -1744,28 +1737,13 @@ def _imap_uid_search(imap: Any, *, last_uid: int, scan_days: int) -> Tuple[List[
         status, data = imap.uid("search", None, criteria)
         status_text = _text(status).upper()
         if status_text == "OK":
-            parsed = _parse_uid_numbers(data)
+            parsed = [uid for uid in _parse_uid_numbers(data) if uid > last_uid]
             if parsed:
                 return parsed, criteria
             had_ok_empty = True
             attempts.append(f"{criteria} -> OK(0)")
             continue
         attempts.append(f"{criteria} -> {status_text or 'UNKNOWN'}")
-
-    # First run: if recent-window search is empty, fallback to ALL so initial backfill
-    # still picks up mailbox history (bounded later by lookback_limit).
-    if last_uid <= 0:
-        for criteria in ("ALL", "(ALL)"):
-            status, data = imap.uid("search", None, criteria)
-            status_text = _text(status).upper()
-            if status_text == "OK":
-                parsed = _parse_uid_numbers(data)
-                if parsed:
-                    return parsed, criteria
-                had_ok_empty = True
-                attempts.append(f"{criteria} -> OK(0)")
-                continue
-            attempts.append(f"{criteria} -> {status_text or 'UNKNOWN'}")
 
     if had_ok_empty:
         # Valid search responses with no matching messages.
@@ -1795,7 +1773,9 @@ def _extract_raw_message_bytes(fetch_data: Any) -> bytes:
     return b""
 
 
-def _normalize_email_row(msg: Any, *, account_id: str, uid: int) -> Optional[Dict[str, Any]]:
+def _normalize_email_row(
+    msg: Any, *, account_id: str, uid: int, message_scope: str = ""
+) -> Optional[Dict[str, Any]]:
     if msg is None:
         return None
     subject = _decode_header_text(msg.get("Subject"))
@@ -1812,7 +1792,9 @@ def _normalize_email_row(msg: Any, *, account_id: str, uid: int) -> Optional[Dic
     if not subject and not snippet:
         return None
 
-    stable_id = _stable_message_id(account_id=account_id, uid=uid, message_id=message_id, subject=subject)
+    stable_id = _stable_message_id(
+        account_id=account_id, uid=uid, message_id=message_id, subject=subject, message_scope=message_scope
+    )
     row = {
         "id": stable_id,
         "account_id": account_id,
@@ -1829,7 +1811,9 @@ def _normalize_email_row(msg: Any, *, account_id: str, uid: int) -> Optional[Dic
     return row
 
 
-def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, Any]:
+def _fetch_new_emails_for_account(
+    account: Dict[str, Any], settings: Dict[str, Any], *, checkpoint: Dict[str, Any], recover: bool = False
+) -> Dict[str, Any]:
     account_id = _text(account.get("account_id")) or _account_storage_id(account)
     provider = _provider_key(account.get("provider"), default="custom")
     email_address = _text(account.get("email_address"))
@@ -1839,6 +1823,7 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
     lookback_limit = _as_int(settings.get("lookback_limit"), 40, minimum=1, maximum=300)
     scan_days = _as_int(settings.get("scan_days"), 21, minimum=1, maximum=365)
 
+    last_uid = checkpoint["uid"]
     if not email_address or not email_password:
         error_text = "Missing email credentials in settings."
         logger.warning(
@@ -1853,10 +1838,9 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
             "account_id": account_id,
             "error": error_text,
             "emails": [],
-            "max_uid_seen": _as_int(redis_client.get(_cursor_key(account_id)), 0, minimum=0),
+            "max_uid_seen": last_uid,
         }
 
-    last_uid = _as_int(redis_client.get(_cursor_key(account_id)), 0, minimum=0)
     host, port = _imap_host_port(account)
     logger.debug(
         "[personal_core] account=%s provider=%s email=%s scan start host=%s port=%s mailbox=%s last_uid=%s",
@@ -1882,7 +1866,7 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
             "account_id": account_id,
             "error": error_text,
             "emails": [],
-            "max_uid_seen": _as_int(redis_client.get(_cursor_key(account_id)), 0, minimum=0),
+            "max_uid_seen": last_uid,
         }
 
     imap = None
@@ -1976,10 +1960,29 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
                 "error": error_text,
             }
 
+        mailbox_name = "INBOX" if mailbox.upper() == "INBOX" else mailbox
+        mailbox_id = hashlib.sha256(f"{host.lower()}:{port}|{mailbox_name}".encode("utf-8")).hexdigest()[:20]
+        _code, validity_data = imap.response("UIDVALIDITY")
+        uidvalidity = _as_int((validity_data or [None])[0], 0, minimum=0)
+        _code, next_data = imap.response("UIDNEXT")
+        uidnext = _as_int((next_data or [None])[0], 0, minimum=0)
+        mailbox_changed = bool(checkpoint["mailbox"] and checkpoint["mailbox"] != mailbox_id)
+        validity_changed = bool(uidvalidity and checkpoint["uidvalidity"] and uidvalidity != checkpoint["uidvalidity"])
+        legacy_cursor_ahead = bool(last_uid and not checkpoint["uidvalidity"] and uidnext and last_uid >= uidnext)
+        message_scope = checkpoint["message_scope"]
+        if mailbox_changed or validity_changed or legacy_cursor_ahead:
+            last_uid = 0
+            message_scope = f"{mailbox_id}:{uidvalidity}"
+        next_checkpoint = {
+            "uid": last_uid,
+            "mailbox": mailbox_id,
+            "uidvalidity": uidvalidity or (0 if mailbox_changed else checkpoint["uidvalidity"]),
+            "message_scope": message_scope,
+        }
         uid_numbers, criteria_used = _imap_uid_search(
             imap,
-            last_uid=last_uid,
-            scan_days=scan_days,
+            last_uid=0 if recover else last_uid,
+            scan_days=7 if recover else scan_days,
         )
         if uid_numbers:
             logger.debug(
@@ -1998,23 +2001,12 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
                 masked_email or "n/a",
                 criteria_used,
             )
-        if not uid_numbers:
-            try:
-                imap.close()
-            except Exception:
-                pass
-            try:
-                imap.logout()
-            except Exception:
-                pass
-            return {
-                "ok": True,
-                "account_id": account_id,
-                "emails": [],
-                "max_uid_seen": last_uid,
-            }
-
-        target_uids = uid_numbers[-lookback_limit:]
+        if recover:
+            if not last_uid:
+                raise ValueError("Run a regular scan before recovering older mail.")
+            target_uids = [uid for uid in uid_numbers if uid <= last_uid][-300:]
+        else:
+            target_uids = uid_numbers[:lookback_limit]
         logger.debug(
             "[personal_core] account=%s provider=%s email=%s fetching_uids=%s (lookback_limit=%s)",
             account_id,
@@ -2025,7 +2017,7 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
         )
         rows: List[Dict[str, Any]] = []
         max_uid_seen = last_uid
-        fetch_attempted = len(target_uids)
+        fetch_attempted = 0
         fetch_status_ok = 0
         fetch_non_ok = 0
         raw_bytes_count = 0
@@ -2034,6 +2026,7 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
         parse_error_count = 0
         dropped_empty_count = 0
         for uid in target_uids:
+            fetch_attempted += 1
             raw_bytes = b""
             uid_fetch_ok = False
             for fetch_query in ("(BODY.PEEK[])", "(RFC822)"):
@@ -2047,24 +2040,25 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
                     break
             if not uid_fetch_ok:
                 fetch_non_ok += 1
-                continue
-            if uid > max_uid_seen:
-                max_uid_seen = uid
+                break
             if not raw_bytes:
                 raw_missing_count += 1
-                continue
+                break
             raw_bytes_count += 1
             try:
                 msg = email.message_from_bytes(raw_bytes)
-            except Exception:
+            except (ValueError, TypeError):
+                # A downloaded malformed message is terminal but remains visible in scan diagnostics.
                 parse_error_count += 1
+                max_uid_seen = max(max_uid_seen, uid)
                 continue
             parsed_count += 1
-            normalized = _normalize_email_row(msg, account_id=account_id, uid=uid)
+            normalized = _normalize_email_row(msg, account_id=account_id, uid=uid, message_scope=message_scope)
             if normalized:
                 rows.append(normalized)
             else:
                 dropped_empty_count += 1
+            max_uid_seen = max(max_uid_seen, uid)
 
         rows.sort(key=lambda row: int(row.get("uid") or 0))
         logger.debug(
@@ -2094,10 +2088,17 @@ def _fetch_new_emails_for_account(account: Dict[str, Any], settings: Dict[str, A
         except Exception:
             pass
 
+        retry_needed = bool(fetch_non_ok or raw_missing_count)
+        next_checkpoint["uid"] = max_uid_seen
         return {
-            "ok": True,
+            "ok": not retry_needed,
+            "error": (
+                "A message could not be fetched. Run recovery again to retry it." if recover else
+                "A message could not be fetched. The next scan will retry it."
+            ) if retry_needed else "",
             "account_id": account_id,
             "emails": rows,
+            "checkpoint": next_checkpoint,
             "max_uid_seen": max_uid_seen,
             "uid_candidates": len(uid_numbers),
             "uids_selected": len(target_uids),
@@ -2497,7 +2498,8 @@ def _calendar_event_rows_from_ics(
                     "email_id": "",
                     "source": "calendar",
                     "calendar_uid": uid,
-                    "calendar_name": calendar_name,
+                    "calendar_name": _calendar_display_name(calendar_name),
+                    "source_updated_ts": _parse_ics_datetime(props.get("LAST-MODIFIED") or props.get("DTSTAMP")),
                     "calendar_account_id": account_id,
                 }
             )
@@ -2727,8 +2729,19 @@ def _combine_duplicate_events(existing: Dict[str, Any], incoming: Dict[str, Any]
             sources.append(source_text)
     if sources:
         primary["matched_sources"] = sources
+    if primary.get("source") != "calendar" and not primary.get("reservation_ref") and secondary.get("reservation_ref"):
+        for key in ("reservation_ref", "source_account_id", "source_sender", "source_updated_ts"):
+            primary[key] = secondary.get(key)
     primary["dedupe_merged"] = True
     return primary
+
+
+def _reservation_identity(row: Dict[str, Any]) -> Tuple[str, str, str]:
+    return (
+        _text(row.get("source_account_id")),
+        _text(row.get("source_sender")),
+        _text(row.get("reservation_ref")),
+    )
 
 
 def _merge_event_rows(
@@ -2746,8 +2759,26 @@ def _merge_event_rows(
         if not isinstance(incoming_row, dict) or not _text(incoming_row.get("id")):
             continue
         candidate = dict(incoming_row)
+        identity = _reservation_identity(candidate)
+        if all(identity):
+            match = next((i for i, existing_row in enumerate(accepted) if _reservation_identity(existing_row) == identity), None)
+            if match is not None:
+                existing_row = accepted[match]
+                if _as_float(candidate.get("source_updated_ts"), 0.0) >= _as_float(existing_row.get("source_updated_ts"), 0.0):
+                    if candidate.get("status") == "canceled":
+                        for key in ("starts_at", "starts_ts", "ends_at", "ends_ts"):
+                            candidate.pop(key, None)
+                    accepted[match] = _row_merge_preserving_id(existing_row, candidate)
+                continue
+        if candidate.get("status") == "canceled":
+            accepted.append(candidate)
+            continue
         duplicate_index = -1
         for idx, existing_row in enumerate(accepted):
+            if existing_row.get("status") == "canceled":
+                continue
+            if all(identity) and all(_reservation_identity(existing_row)) and identity != _reservation_identity(existing_row):
+                continue
             local = _event_duplicate_local(existing_row, candidate)
             if local == "maybe" and llm_client is not None and ai_checks_remaining <= 0:
                 local = "no"
@@ -2767,8 +2798,10 @@ def _merge_event_rows(
         accepted.append(candidate)
         accepted_incoming.append(candidate)
 
-    accepted.sort(key=lambda row: _as_float(row.get("starts_ts"), 0.0, minimum=0.0))
-    return accepted[: max(1, int(max_items))], accepted_incoming
+    merged = _prioritize_current_events(accepted, max_items=max_items)
+    new_ids = {_text(row.get("id")) for row in accepted_incoming}
+    new_events = [row for row in merged if _text(row.get("id")) in new_ids and row.get("status") != "canceled"]
+    return merged, new_events
 
 
 def _response_ok(response: Any, *, allowed: Optional[set[int]] = None) -> bool:
@@ -2947,6 +2980,24 @@ def _caldav_discover_calendar_urls(root_url: str, *, auth: Tuple[str, str], filt
     return calendar_urls
 
 
+class _CalendarReportError(ValueError):
+    def __init__(self, status: int):
+        super().__init__(f"CalDAV calendar query failed (HTTP {status}).")
+        self.status = status
+
+
+def _checked_calendar_feed(value: Any) -> str:
+    body = _text(value)
+    lines = [line.upper() for line in _unfold_ics_lines(body)]
+    if (
+        not lines or lines[0].lstrip("\ufeff") != "BEGIN:VCALENDAR"
+        or lines[-1] != "END:VCALENDAR"
+        or lines.count("BEGIN:VEVENT") != lines.count("END:VEVENT")
+    ):
+        raise ValueError("The server did not return a complete calendar.")
+    return body
+
+
 def _caldav_report_events(
     calendar_url: str,
     *,
@@ -2971,10 +3022,25 @@ def _caldav_report_events(
   </c:filter>
 </c:calendar-query>"""
     response = _caldav_request("REPORT", calendar_url, auth=auth, body=body, depth="1")
-    if not _response_ok(response, allowed={207}):
-        return []
-    rows = _caldav_response_rows(getattr(response, "text", ""), base_url=calendar_url)
-    return [_text(row.get("calendar_data")) for row in rows if _text(row.get("calendar_data"))]
+    status = _as_int(getattr(response, "status_code", 0), 0)
+    if status != 207:
+        raise _CalendarReportError(status)
+    root = ET.fromstring(_text(getattr(response, "text", "")))
+    if root.tag != f"{{{_CALDAV_NS['d']}}}multistatus":
+        raise ValueError("The server did not return a calendar query result.")
+    calendars = []
+    for entry in root.findall("d:response", _CALDAV_NS):
+        data = ""
+        for propstat in entry.findall("d:propstat", _CALDAV_NS):
+            status_line = _xml_find_text(propstat, "d:status").split()
+            if len(status_line) > 1 and status_line[1] == "200":
+                data = _xml_find_text(propstat, "d:prop/c:calendar-data")
+                if data:
+                    break
+        if not data:
+            raise ValueError("A calendar item could not be read.")
+        calendars.append(_checked_calendar_feed(data))
+    return calendars
 
 
 def _calendar_auto_add_enabled(account: Dict[str, Any], settings: Dict[str, Any]) -> bool:
@@ -3132,7 +3198,7 @@ def _caldav_put_calendar_event(
 def _email_event_candidate_for_calendar(event: Dict[str, Any], *, settings: Dict[str, Any]) -> bool:
     if not isinstance(event, dict):
         return False
-    if _text(event.get("source")) == "calendar":
+    if _text(event.get("source")) == "calendar" or _text(event.get("status")) in {"canceled", "rescheduled"}:
         return False
     if not _text(event.get("title")):
         return False
@@ -3219,7 +3285,7 @@ def _auto_add_email_events_to_calendar(
             row["id"] = hashlib.sha1(f"calendar|{account_id}|{uid}".encode("utf-8", errors="ignore")).hexdigest()[:24]
             row["source"] = "calendar"
             row["calendar_uid"] = uid
-            row["calendar_name"] = collection_url
+            row["calendar_name"] = _calendar_display_name(collection_url)
             row["calendar_account_id"] = account_id
         row["calendar_created_from_email_id"] = _text(event.get("email_id")) or _text(event.get("id"))
         row["calendar_created_url"] = target_url
@@ -3269,16 +3335,19 @@ def _fetch_calendar_events_for_account(account: Dict[str, Any], settings: Dict[s
                     "error": f"Calendar iCal fetch failed (HTTP {_as_int(getattr(response, 'status_code', 0), 0, minimum=0)}).",
                 }
             rows = _calendar_event_rows_from_ics(
-                getattr(response, "text", ""),
+                _checked_calendar_feed(getattr(response, "text", "")),
                 account_id=account_id,
-                calendar_name=raw_url,
+                calendar_name="Private calendar",
                 range_start=range_start,
                 range_end=range_end,
                 max_events=max_events,
             )
-            return {"ok": True, "account_id": account_id, "events": rows, "calendar_count": len(rows), "source": "ics"}
+            return {
+                "ok": True, "account_id": account_id, "events": rows, "calendar_count": len(rows), "source": "ics",
+                "range_start": range_start, "range_end": range_end, "complete": len(rows) < max_events,
+            }
         except Exception as exc:
-            return {"ok": False, "account_id": account_id, "events": [], "error": f"Calendar iCal fetch failed: {exc}"}
+            return {"ok": False, "account_id": account_id, "events": [], "error": f"Calendar iCal fetch failed ({type(exc).__name__})."}
 
     if not raw_url:
         return {
@@ -3297,18 +3366,28 @@ def _fetch_calendar_events_for_account(account: Dict[str, Any], settings: Dict[s
 
     auth = (username, password)
     try:
-        calendar_urls = [{"url": raw_url, "display_name": raw_url}]
-        direct_blobs = _caldav_report_events(raw_url, auth=auth, start_ts=range_start, end_ts=range_end)
-        if not direct_blobs:
+        try:
+            direct_blobs = _caldav_report_events(raw_url, auth=auth, start_ts=range_start, end_ts=range_end)
+        except _CalendarReportError as exc:
+            if exc.status not in {400, 403, 404, 405, 501}:
+                raise
+            direct_blobs = None
+        if not direct_blobs or filters:
             calendar_urls = _caldav_discover_calendar_urls(raw_url, auth=auth, filters=filters)
+            if not calendar_urls:
+                raise ValueError("No matching calendars could be verified.")
+        else:
+            calendar_urls = [{"url": raw_url, "display_name": "Connected calendar"}]
 
         rows: List[Dict[str, Any]] = []
         for calendar in calendar_urls:
             url = _text(calendar.get("url"))
-            display_name = _text(calendar.get("display_name")) or url
+            display_name = _calendar_display_name(calendar.get("display_name"))
             if not url:
                 continue
-            blobs = direct_blobs if url == raw_url and direct_blobs else _caldav_report_events(url, auth=auth, start_ts=range_start, end_ts=range_end)
+            blobs = direct_blobs if url == raw_url and direct_blobs is not None else _caldav_report_events(
+                url, auth=auth, start_ts=range_start, end_ts=range_end
+            )
             for blob in blobs:
                 rows.extend(
                     _calendar_event_rows_from_ics(
@@ -3329,11 +3408,14 @@ def _fetch_calendar_events_for_account(account: Dict[str, Any], settings: Dict[s
             "ok": True,
             "account_id": account_id,
             "events": rows[:max_events],
-            "calendar_count": len(rows[:max_events]),
+            "calendar_count": min(len(rows), max_events),
             "source": "caldav",
+            "range_start": range_start,
+            "range_end": range_end,
+            "complete": len(rows) < max_events,
         }
     except Exception as exc:
-        return {"ok": False, "account_id": account_id, "events": [], "error": f"Calendar CalDAV fetch failed: {exc}"}
+        return {"ok": False, "account_id": account_id, "events": [], "error": str(exc) if isinstance(exc, _CalendarReportError) else f"Calendar CalDAV fetch failed ({type(exc).__name__})."}
 
 
 def _test_email_account(account: Dict[str, Any]) -> Dict[str, Any]:
@@ -3818,17 +3900,29 @@ def _merge_calendar_events_into_profile(
     calendar_events: List[Dict[str, Any]],
     settings: Dict[str, Any],
     llm_client: Any = None,
+    *,
+    snapshot: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     account_id = _text(account.get("account_id")) or _account_storage_id(account)
     max_items = _as_int(settings.get("max_event_entries"), 260, minimum=20, maximum=2000)
     existing_rows = [row for row in list(profile.get("upcoming_events") or []) if isinstance(row, dict)]
     existing_ids = {_text(row.get("id")) for row in existing_rows if _text(row.get("id"))}
-    kept = [
-        dict(row)
-        for row in existing_rows
-        if not (_text(row.get("source")) == "calendar" and _text(row.get("calendar_account_id")) == account_id)
-    ]
     incoming = [dict(row) for row in calendar_events if isinstance(row, dict) and _text(row.get("id"))]
+    incoming_ids = {_text(row.get("id")) for row in incoming}
+    snapshot = snapshot or {}
+    range_start = _as_float(snapshot.get("range_start"), 0.0)
+    range_end = _as_float(snapshot.get("range_end"), float("inf"))
+
+    def should_keep(row: Dict[str, Any]) -> bool:
+        if _text(row.get("source")) != "calendar" or _text(row.get("calendar_account_id")) != account_id:
+            return True
+        if _text(row.get("id")) in incoming_ids:
+            return False
+        starts = _as_float(row.get("starts_ts"), 0.0)
+        ends = _as_float(row.get("ends_ts"), starts) or starts
+        return not snapshot.get("complete", True) or starts > range_end or ends < range_start
+
+    kept = [dict(row) for row in existing_rows if should_keep(row)]
     merged_rows, accepted_incoming = _merge_event_rows(
         kept,
         incoming,
@@ -3843,44 +3937,56 @@ def _merge_calendar_events_into_profile(
     return merged, new_rows
 
 
-def _persist_normalized_emails(account_id: str, rows: List[Dict[str, Any]], *, max_stored: int) -> Dict[str, Any]:
-    history_key = _history_key(account_id)
-    processed_key = _processed_key(account_id)
-    inserted: List[Dict[str, Any]] = []
-
+def _new_email_rows(account_id: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen: set[str] = set()
+    new_rows = []
     for row in rows:
         row_id = _text(row.get("id"))
-        if not row_id:
+        if not row_id or row_id in seen:
             continue
-        try:
-            added = int(redis_client.sadd(processed_key, row_id) or 0)
-        except Exception:
-            added = 1
-        if added <= 0:
-            continue
-        inserted.append(dict(row))
-        try:
-            redis_client.rpush(history_key, json.dumps(row, ensure_ascii=False))
-        except Exception:
-            continue
+        seen.add(row_id)
+        if not redis_client.sismember(_processed_key(account_id), row_id):
+            new_rows.append(row)
+    return new_rows
 
-    if max_stored > 0:
-        try:
-            redis_client.ltrim(history_key, -int(max_stored), -1)
-        except Exception:
-            pass
 
+def _commit_account_scan(
+    account_id: str,
+    profile_id: str,
+    profile: Dict[str, Any],
+    rows: List[Dict[str, Any]],
+    *,
+    max_stored: int,
+    original_profile: Any,
+    original_checkpoint: Any,
+    checkpoint: Optional[Dict[str, Any]],
+    recover: bool,
+) -> None:
+    profile_key = _profile_key(profile_id)
+    cursor_key = _cursor_key(account_id)
+    pipe = redis_client.pipeline()
     try:
-        redis_client.sadd(_PERSONAL_ACCOUNTS_SET_KEY, account_id)
-    except Exception:
-        pass
-
-    total_stored = _as_int(redis_client.llen(history_key), 0, minimum=0)
-    return {
-        "inserted": inserted,
-        "inserted_count": len(inserted),
-        "total_stored": total_stored,
-    }
+        pipe.watch(profile_key, cursor_key)
+        if redis_client.get(profile_key) != original_profile or redis_client.get(cursor_key) != original_checkpoint:
+            raise RuntimeError("Personal records changed during the scan. The next scan will retry.")
+        pipe.multi()
+        history_key = _history_key(account_id)
+        if rows:
+            encoded = [json.dumps(row, ensure_ascii=False) for row in rows]
+            if recover:
+                pipe.lpush(history_key, *reversed(encoded))
+            else:
+                pipe.rpush(history_key, *encoded)
+            pipe.sadd(_processed_key(account_id), *(row["id"] for row in rows))
+        pipe.ltrim(history_key, -max_stored, -1)
+        pipe.sadd(_PERSONAL_ACCOUNTS_SET_KEY, account_id)
+        pipe.set(profile_key, json.dumps(profile, ensure_ascii=False))
+        pipe.sadd(_PERSONAL_PROFILES_SET_KEY, profile_id)
+        if checkpoint is not None:
+            pipe.set(cursor_key, json.dumps(checkpoint))
+        pipe.execute()
+    finally:
+        pipe.reset()
 
 
 def _load_email_history(account_id: str, *, limit: int = 2000) -> List[Dict[str, Any]]:
@@ -3959,6 +4065,10 @@ def _load_profile(profile_id: str) -> Dict[str, Any]:
     merged_stats = dict(_default_profile(profile_id).get("stats") or {})
     merged_stats.update(stats)
     base["stats"] = merged_stats
+    if isinstance(base.get("upcoming_events"), list):
+        for event in base["upcoming_events"]:
+            if isinstance(event, dict) and _text(event.get("source")) == "calendar":
+                event["calendar_name"] = _calendar_display_name(event.get("calendar_name"))
     if not isinstance(base.get("account_ids"), list):
         base["account_ids"] = []
     for key_name in (
@@ -4570,14 +4680,16 @@ def _email_insight_schema() -> Dict[str, Any]:
                 {
                     "title": text,
                     "kind": {"type": "string", "enum": ["movie", "trip", "appointment", "payment_due", "event", "other"]},
-                    "starts_at": text,
+                    "starts_at": nullable_text,
                     "ends_at": nullable_text,
                     "location": nullable_text,
+                    "reservation_ref": nullable_text,
+                    "status": {"type": ["string", "null"], "enum": ["confirmed", "rescheduled", "canceled", None]},
                     "summary": nullable_text,
                     "confidence": number,
                     "email_id": text,
                 },
-                ["title", "kind", "starts_at", "ends_at", "location", "summary", "confidence", "email_id"],
+                ["title", "kind", "starts_at", "ends_at", "location", "reservation_ref", "status", "summary", "confidence", "email_id"],
             ),
             "subscriptions": row(
                 {
@@ -4587,10 +4699,12 @@ def _email_insight_schema() -> Dict[str, Any]:
                     "currency": nullable_text,
                     "cadence": {"type": "string", "enum": ["monthly", "yearly", "weekly", "quarterly", "unknown"]},
                     "next_charge_at": nullable_text,
+                    "subscription_ref": nullable_text,
+                    "status": {"type": ["string", "null"], "enum": ["active", "canceled", None]},
                     "confidence": number,
                     "email_id": text,
                 },
-                ["merchant", "plan", "amount", "currency", "cadence", "next_charge_at", "confidence", "email_id"],
+                ["merchant", "plan", "amount", "currency", "cadence", "next_charge_at", "subscription_ref", "status", "confidence", "email_id"],
             ),
             "deliveries": row(
                 {
@@ -4691,8 +4805,8 @@ def _llm_extract_updates(
         "  \"spending_habits\":[{\"merchant\":\"\",\"amount\":0.0,\"currency\":\"USD\",\"category\":\"\",\"confidence\":0.0,\"email_id\":\"\",\"observed_at\":\"YYYY-MM-DDTHH:MM:SS\"}],\n"
         "  \"favorite_places\":[{\"name\":\"\",\"reason\":\"\",\"confidence\":0.0}],\n"
         "  \"important_notes\":[{\"title\":\"\",\"summary\":\"\",\"kind\":\"\",\"confidence\":0.0,\"email_id\":\"\",\"date_iso\":\"YYYY-MM-DDTHH:MM:SS\"}],\n"
-        "  \"upcoming_events\":[{\"title\":\"\",\"kind\":\"movie|trip|appointment|payment_due|event|other\",\"starts_at\":\"YYYY-MM-DDTHH:MM:SS\",\"ends_at\":\"\",\"location\":\"\",\"summary\":\"\",\"confidence\":0.0,\"email_id\":\"\"}],\n"
-        "  \"subscriptions\":[{\"merchant\":\"\",\"plan\":\"\",\"amount\":0.0,\"currency\":\"USD\",\"cadence\":\"monthly|yearly|weekly|quarterly|unknown\",\"next_charge_at\":\"YYYY-MM-DDTHH:MM:SS\",\"confidence\":0.0,\"email_id\":\"\"}],\n"
+        "  \"upcoming_events\":[{\"title\":\"\",\"kind\":\"movie|trip|appointment|payment_due|event|other\",\"starts_at\":\"YYYY-MM-DDTHH:MM:SS\",\"ends_at\":\"\",\"location\":\"\",\"summary\":\"\",\"reservation_ref\":null,\"status\":\"confirmed|rescheduled|canceled\",\"confidence\":0.0,\"email_id\":\"\"}],\n"
+        "  \"subscriptions\":[{\"merchant\":\"\",\"plan\":\"\",\"amount\":0.0,\"currency\":\"USD\",\"cadence\":\"monthly|yearly|weekly|quarterly|unknown\",\"next_charge_at\":\"YYYY-MM-DDTHH:MM:SS\",\"subscription_ref\":null,\"status\":\"active|canceled\",\"confidence\":0.0,\"email_id\":\"\"}],\n"
         "  \"deliveries\":[{\"carrier\":\"\",\"tracking_id\":\"\",\"order_number\":\"\",\"item_description\":\"\",\"status\":\"label_created|in_transit|out_for_delivery|delivered|exception|update\",\"eta_at\":\"YYYY-MM-DDTHH:MM:SS\",\"merchant\":\"\",\"summary\":\"\",\"confidence\":0.0,\"email_id\":\"\"}],\n"
         "  \"action_items\":[{\"title\":\"\",\"summary\":\"\",\"kind\":\"payment_due|verification|response_required|task\",\"due_at\":\"YYYY-MM-DDTHH:MM:SS\",\"status\":\"open|done\",\"confidence\":0.0,\"email_id\":\"\"}]\n"
         "}\n"
@@ -4709,6 +4823,8 @@ def _llm_extract_updates(
         "- Promotional emails may produce upcoming_events only when they include a concrete future date/time relevant to the user.\n"
         "- subscriptions should capture recurring or renewal billing when present.\n"
         "- subscriptions should not capture sign-up offers, trial ads, reward offers, or general marketing promotions.\n"
+        "- When present, copy an explicit reservation confirmation code or subscription ID into the matching reference field.\n"
+        "- Use canceled or rescheduled only for an explicit notice about that reservation or subscription. A cancellation may have no new date.\n"
         "- deliveries should capture shipping/tracking status when present.\n"
         "- Put purchase identifiers in order_number (not tracking_id).\n"
         "- Use tracking_id only for carrier tracking references.\n"
@@ -4723,7 +4839,9 @@ def _llm_extract_updates(
         "and confidence values. Spending must represent an actual charge, receipt, paid invoice, or confirmed purchase—not "
         "an advertisement, reward, coupon, offer, claimed value, savings, or spend threshold. Events need a concrete plausible "
         "future schedule; subscriptions need recurring or renewal billing; deliveries need genuine shipping status; and action "
-        "items need a user-facing required action. Keep notes concise and leave a category empty when evidence is insufficient."
+        "items need a user-facing required action. Copy explicit reservation codes and subscription IDs when present. "
+        "Use canceled or rescheduled only when the message explicitly says that happened to the named record. "
+        "A cancellation can omit the schedule. Keep notes concise and leave a category empty when evidence is insufficient."
     )
 
     async def _call() -> Dict[str, Any]:
@@ -4748,15 +4866,7 @@ def _llm_extract_updates(
 
     text = _text(((response or {}).get("message") or {}).get("content"))
     if not text:
-        return {
-            "spending_habits": [],
-            "favorite_places": [],
-            "important_notes": [],
-            "upcoming_events": [],
-            "subscriptions": [],
-            "deliveries": [],
-            "action_items": [],
-        }
+        return None
 
     blob = extract_json(text) or text
     try:
@@ -4834,17 +4944,48 @@ def _normalize_note_row(row: Dict[str, Any], *, min_conf: float) -> Optional[Dic
     }
 
 
-def _normalize_event_row(row: Dict[str, Any], *, min_conf: float) -> Optional[Dict[str, Any]]:
+def _source_reference(value: Any, source_email: Optional[Dict[str, Any]]) -> str:
+    reference = re.sub(r"[^a-z0-9]", "", _text(value).lower())
+    if not source_email or not 4 <= len(reference) <= 64:
+        return ""
+    evidence = _email_text_blob(source_email).lower()
+    # Allow providers to separate the same identifier with spaces or hyphens.
+    pattern = r"[- ]?".join(map(re.escape, reference))
+    return reference if re.search(rf"(?<![a-z0-9]){pattern}(?![a-z0-9])", evidence) else ""
+
+
+def _record_source_fields(source_email: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not source_email:
+        return {}
+    _name, sender = parseaddr(_text(source_email.get("from")))
+    return {
+        "source_account_id": _text(source_email.get("account_id")),
+        "source_sender": sender.rpartition("@")[2].lower(),
+        "source_updated_ts": _as_float(source_email.get("date_ts"), 0.0, minimum=0.0),
+    }
+
+
+def _normalize_event_row(
+    row: Dict[str, Any], *, min_conf: float, source_email: Optional[Dict[str, Any]] = None
+) -> Optional[Dict[str, Any]]:
     if not isinstance(row, dict):
         return None
     title = _text(row.get("title"))
+    reference = _source_reference(row.get("reservation_ref"), source_email)
+    status = _slug(row.get("status"), default="confirmed")
+    if status in {"canceled", "cancelled"}:
+        if not reference:
+            return None
+        status = "canceled"
+    elif status != "rescheduled":
+        status = "confirmed"
     starts_at = _text(row.get("starts_at"))
     starts_ts = _parse_iso_to_ts(starts_at)
-    if starts_ts <= 0:
+    if starts_ts <= 0 and status != "canceled":
         starts_ts = _coerce_event_ts(" ".join([title, _text(row.get("summary")), _text(row.get("location"))]), fallback_ts=0.0)
         starts_at = _iso_from_ts(starts_ts)
     confidence = _as_float(row.get("confidence"), 0.0, minimum=0.0, maximum=1.0)
-    if not title or starts_ts <= 0:
+    if not title or (starts_ts <= 0 and status != "canceled"):
         return None
     if confidence < min_conf:
         return None
@@ -4870,6 +5011,9 @@ def _normalize_event_row(row: Dict[str, Any], *, min_conf: float) -> Optional[Di
         "summary": _text(row.get("summary")),
         "confidence": confidence,
         "email_id": email_id,
+        "reservation_ref": reference,
+        "status": status,
+        **_record_source_fields(source_email),
     }
 
 
@@ -4892,7 +5036,9 @@ def _normalize_favorite_place_row(row: Dict[str, Any], *, min_conf: float) -> Op
     }
 
 
-def _normalize_subscription_row(row: Dict[str, Any], *, min_conf: float) -> Optional[Dict[str, Any]]:
+def _normalize_subscription_row(
+    row: Dict[str, Any], *, min_conf: float, source_email: Optional[Dict[str, Any]] = None
+) -> Optional[Dict[str, Any]]:
     if not isinstance(row, dict):
         return None
     merchant = _text(row.get("merchant") or row.get("name"))
@@ -4902,6 +5048,8 @@ def _normalize_subscription_row(row: Dict[str, Any], *, min_conf: float) -> Opti
     if confidence < min_conf:
         return None
 
+    reference = _source_reference(row.get("subscription_ref"), source_email)
+    status = "canceled" if _slug(row.get("status"), default="active") in {"canceled", "cancelled"} else "active"
     amount = _as_float(row.get("amount"), 0.0, minimum=0.0)
     cadence = _slug(row.get("cadence"), default="unknown")
     if cadence not in {"monthly", "yearly", "weekly", "quarterly", "unknown"}:
@@ -4909,7 +5057,7 @@ def _normalize_subscription_row(row: Dict[str, Any], *, min_conf: float) -> Opti
 
     next_charge_at = _text(row.get("next_charge_at") or row.get("next_charge"))
     next_charge_ts = _parse_iso_to_ts(next_charge_at)
-    if next_charge_ts <= 0:
+    if next_charge_ts <= 0 and status != "canceled":
         next_charge_ts = _coerce_event_ts(" ".join([_text(row.get("plan")), _text(row.get("summary"))]), fallback_ts=0.0)
         next_charge_at = _iso_from_ts(next_charge_ts) if next_charge_ts > 0 else ""
 
@@ -4917,7 +5065,10 @@ def _normalize_subscription_row(row: Dict[str, Any], *, min_conf: float) -> Opti
     stable = _text(row.get("id"))
     if not stable:
         stable = hashlib.sha1(
-            f"sub|{_dedupe_token(merchant)}|{_dedupe_token(row.get('plan'))}|{cadence}".encode("utf-8", errors="ignore")
+            (
+                f"subref|{_text((source_email or {}).get('account_id'))}|{_dedupe_token(merchant)}|{reference}" if reference else
+                f"sub|{_dedupe_token(merchant)}|{_dedupe_token(row.get('plan'))}|{cadence}"
+            ).encode("utf-8", errors="ignore")
         ).hexdigest()[:24]
 
     return {
@@ -4931,6 +5082,9 @@ def _normalize_subscription_row(row: Dict[str, Any], *, min_conf: float) -> Opti
         "next_charge_ts": next_charge_ts if next_charge_ts > 0 else 0.0,
         "confidence": confidence,
         "email_id": email_id,
+        "subscription_ref": reference,
+        "status": status,
+        **_record_source_fields(source_email),
     }
 
 
@@ -5068,6 +5222,11 @@ def _normalize_extracted_payload(
         if isinstance(row, dict) and _text(row.get("id"))
     }
 
+    def source_email(row: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(row, dict):
+            return None
+        return email_by_id.get(_text(row.get("email_id"))) or (next(iter(email_by_id.values())) if len(email_by_id) == 1 else None)
+
     for row in payload.get("spending_habits") or []:
         if _spending_row_blocked_by_source_email(row, email_by_id):
             continue
@@ -5086,22 +5245,21 @@ def _normalize_extracted_payload(
             out["important_notes"].append(normalized)
 
     for row in payload.get("upcoming_events") or []:
-        normalized = _normalize_event_row(row, min_conf=min_confidence)
+        normalized = _normalize_event_row(row, min_conf=min_confidence, source_email=source_email(row))
         if normalized:
             out["upcoming_events"].append(normalized)
 
     for row in payload.get("subscriptions") or []:
-        normalized = _normalize_subscription_row(row, min_conf=min_confidence)
+        normalized = _normalize_subscription_row(row, min_conf=min_confidence, source_email=source_email(row))
         if normalized:
             out["subscriptions"].append(normalized)
 
     for row in payload.get("deliveries") or []:
         normalized = _normalize_delivery_row(row, min_conf=min_confidence)
         if normalized:
-            source_email = email_by_id.get(_text(normalized.get("email_id")))
-            if source_email is None and len(email_by_id) == 1:
-                source_email = next(iter(email_by_id.values()))
-            source_ts = _as_float((source_email or {}).get("date_ts"), time.time(), minimum=0.0)
+            owner_email = source_email(row)
+            source_ts = _as_float((owner_email or {}).get("date_ts"), time.time(), minimum=0.0)
+            normalized.update(_record_source_fields(owner_email))
             normalized["first_seen_ts"] = source_ts
             normalized["last_seen_ts"] = source_ts
             out["deliveries"].append(normalized)
@@ -5109,7 +5267,7 @@ def _normalize_extracted_payload(
     for row in payload.get("action_items") or []:
         normalized = _normalize_action_item_row(row, min_conf=min_confidence)
         if normalized:
-            out["action_items"].append(normalized)
+            out["action_items"].append({**normalized, **_record_source_fields(source_email(row))})
 
     return out
 
@@ -5161,32 +5319,54 @@ def _subscription_dedupe_key(row: Dict[str, Any]) -> str:
 
 
 def _dedupe_subscriptions(rows: List[Dict[str, Any]], *, max_items: int) -> List[Dict[str, Any]]:
-    by_key: Dict[str, Dict[str, Any]] = {}
-    passthrough: List[Dict[str, Any]] = []
+    merged: List[Dict[str, Any]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        item = dict(row)
-        key = _subscription_dedupe_key(item)
-        if not key:
-            passthrough.append(item)
+        reference = _text(row.get("subscription_ref"))
+        mailbox = _text(row.get("source_account_id"))
+        merchant = _dedupe_token(row.get("merchant"))
+        key = _subscription_dedupe_key(row)
+        exact = []
+        fallback = []
+        for index, current in enumerate(merged):
+            current_ref = _text(current.get("subscription_ref"))
+            current_account = _text(current.get("source_account_id"))
+            if mailbox and current_account and mailbox != current_account:
+                continue
+            if reference and current_ref:
+                if reference == current_ref and merchant == _dedupe_token(current.get("merchant")):
+                    exact.append(index)
+            elif key and key == _subscription_dedupe_key(current):
+                fallback.append(index)
+        matches = exact or fallback
+        if len(matches) != 1:
+            merged.append(dict(row))
             continue
-        existing = by_key.get(key)
-        if existing is None:
-            by_key[key] = item
-            continue
-        existing_ts = _as_float(existing.get("next_charge_ts"), 0.0, minimum=0.0)
-        item_ts = _as_float(item.get("next_charge_ts"), 0.0, minimum=0.0)
-        existing_conf = _as_float(existing.get("confidence"), 0.0, minimum=0.0)
-        item_conf = _as_float(item.get("confidence"), 0.0, minimum=0.0)
-        if item_ts > existing_ts or (item_ts == existing_ts and item_conf >= existing_conf):
-            by_key[key] = _row_merge_preserving_id(existing, item)
-        else:
-            by_key[key] = _row_merge_preserving_id(item, existing, preserve_id=existing.get("id"))
 
-    out = list(by_key.values()) + passthrough
-    out.sort(key=lambda row: _as_float(row.get("next_charge_ts"), 0.0, minimum=0.0), reverse=True)
-    return out[: max(1, int(max_items))]
+        index = matches[0]
+        current = merged[index]
+        def recency(item: Dict[str, Any]) -> Tuple[float, float, float]:
+            return (
+                _as_float(item.get("source_updated_ts"), 0.0),
+                _as_float(item.get("next_charge_ts"), 0.0),
+                _as_float(item.get("confidence"), 0.0),
+            )
+
+        older, newer = (current, row) if recency(row) >= recency(current) else (row, current)
+        update = dict(newer)
+        if _text(newer.get("status")) == "canceled":
+            for key_to_keep in ("amount", "next_charge_ts", "next_charge_at", "currency", "cadence"):
+                if older.get(key_to_keep):
+                    update.pop(key_to_keep, None)
+        merged[index] = _row_merge_preserving_id(older, update, preserve_id=current.get("id"))
+
+    now_ts = time.time()
+    merged.sort(key=lambda row: (
+        _subscription_status(row, now_ts=now_ts) == "active",
+        _as_float(row.get("next_charge_ts"), 0.0),
+    ), reverse=True)
+    return merged[:max_items]
 
 
 def _delivery_dedupe_key(row: Dict[str, Any]) -> str:
@@ -5439,6 +5619,19 @@ def _repair_delivery_row_fields(row: Dict[str, Any], *, now_ts: Optional[float] 
     return fixed
 
 
+def _prioritize_current_events(rows: List[Dict[str, Any]], *, max_items: int) -> List[Dict[str, Any]]:
+    now_ts = time.time()
+
+    def priority(row: Dict[str, Any]) -> Tuple[int, float]:
+        starts = _as_float(row.get("starts_ts"), 0.0)
+        ends = _as_float(row.get("ends_ts"), starts) or starts
+        if row.get("status") != "canceled" and ends >= now_ts:
+            return (0, starts)
+        return (1, -max(starts, _as_float(row.get("source_updated_ts"), 0.0)))
+
+    return sorted(rows, key=priority)[:max(1, int(max_items))]
+
+
 def _cleanup_events(rows: List[Dict[str, Any]], *, max_items: int) -> List[Dict[str, Any]]:
     kept: List[Dict[str, Any]] = []
     cutoff = time.time() - (30 * 86400)
@@ -5446,11 +5639,11 @@ def _cleanup_events(rows: List[Dict[str, Any]], *, max_items: int) -> List[Dict[
         if not isinstance(row, dict):
             continue
         starts_ts = _as_float(row.get("starts_ts"), 0.0, minimum=0.0)
-        if starts_ts > 0 and starts_ts < cutoff:
+        last_activity = max(starts_ts, _as_float(row.get("ends_ts"), 0.0), _as_float(row.get("source_updated_ts"), 0.0))
+        if 0 < last_activity < cutoff:
             continue
         kept.append(dict(row))
-    kept.sort(key=lambda row: _as_float(row.get("starts_ts"), 0.0))
-    return kept[: max(1, int(max_items))]
+    return _prioritize_current_events(kept, max_items=max_items)
 
 
 def _delivery_is_stale(row: Dict[str, Any], *, now_ts: float) -> bool:
@@ -5489,18 +5682,48 @@ def _cleanup_deliveries(
     return _dedupe_deliveries(kept, max_items=max_items)
 
 
+def _subscription_status(row: Dict[str, Any], *, now_ts: float) -> str:
+    if _slug(row.get("status"), default="active") in {"canceled", "cancelled"}:
+        return "canceled"
+    charge = _as_float(row.get("next_charge_ts"), _parse_iso_to_ts(row.get("next_charge_at")), minimum=0.0)
+    cutoff = now_ts
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", _text(row.get("next_charge_at"))):
+        cutoff = datetime.fromtimestamp(now_ts).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    return "archived" if charge and charge < cutoff else "active"
+
+
+def _action_status(row: Dict[str, Any], *, now_ts: float) -> str:
+    user_status = _text(row.get("user_status"))
+    if user_status in {"open", "done", "dismissed"}:
+        return user_status
+    status = _slug(row.get("status"), default="open")
+    due_ts = _as_float(row.get("due_ts"), _parse_iso_to_ts(row.get("due_at")), minimum=0.0)
+    last_relevant_ts = due_ts or _as_float(row.get("source_updated_ts"), 0.0, minimum=0.0)
+    if status == "open" and 0 < last_relevant_ts < now_ts - 30 * 86400:
+        return "archived"
+    return status
+
+
 def _cleanup_action_items(rows: List[Dict[str, Any]], *, max_items: int) -> List[Dict[str, Any]]:
-    kept: List[Dict[str, Any]] = []
-    stale_cutoff = time.time() - (30 * 86400)
+    now_ts = time.time()
+    by_id: Dict[str, Dict[str, Any]] = {}
     for row in rows:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or not _text(row.get("id")):
             continue
-        status = _slug(row.get("status"), default="open")
-        due_ts = _as_float(row.get("due_ts"), 0.0, minimum=0.0)
-        if status == "done" and due_ts > 0 and due_ts < stale_cutoff:
-            continue
-        kept.append(dict(row))
-    return _dedupe_action_items(kept, max_items=max_items)
+        row_id = _text(row["id"])
+        existing = by_id.get(row_id)
+        if existing is None:
+            by_id[row_id] = row
+        elif _as_float(row.get("source_updated_ts"), 0.0) >= _as_float(existing.get("source_updated_ts"), 0.0):
+            by_id[row_id] = _row_merge_preserving_id(existing, row)
+    deduped = _dedupe_action_items(list(by_id.values()), max_items=max(len(by_id), 1))
+    active = [row for row in deduped if _action_status(row, now_ts=now_ts) == "open"]
+    inactive = [row for row in deduped if _action_status(row, now_ts=now_ts) != "open"]
+    inactive.sort(key=lambda row: max(
+        _as_float(row.get("reviewed_ts"), 0.0), _as_float(row.get("source_updated_ts"), 0.0),
+        _as_float(row.get("due_ts"), 0.0),
+    ), reverse=True)
+    return (active + inactive)[:max_items]
 
 
 def _merge_profile_updates(
@@ -5590,13 +5813,7 @@ def _merge_profile_updates(
     subscriptions_existing = list(merged.get("subscriptions") or [])
     subscriptions_incoming = list(updates.get("subscriptions") or [])
     merged["subscriptions"] = _dedupe_subscriptions(
-        _merge_rows_by_id(
-            subscriptions_existing,
-            subscriptions_incoming,
-            max_items=300,
-            sort_key="next_charge_ts",
-            reverse=True,
-        ),
+        subscriptions_existing + subscriptions_incoming,
         max_items=300,
     )
 
@@ -5641,14 +5858,7 @@ def _merge_profile_updates(
 
     action_existing = list(merged.get("action_items") or [])
     action_incoming = list(updates.get("action_items") or [])
-    merged_actions = _merge_rows_by_id(
-        action_existing,
-        action_incoming,
-        max_items=300,
-        sort_key="due_ts",
-        reverse=False,
-    )
-    merged["action_items"] = _cleanup_action_items(merged_actions, max_items=300)
+    merged["action_items"] = _cleanup_action_items(action_existing + action_incoming, max_items=300)
 
     spend_total, spend_30d = _compute_spending_totals(list(merged.get("spending_habits") or []))
 
@@ -5672,7 +5882,7 @@ def _merge_profile_updates(
         [
             row
             for row in list(merged.get("action_items") or [])
-            if isinstance(row, dict) and _slug(row.get("status"), default="open") == "open"
+            if isinstance(row, dict) and _action_status(row, now_ts=now_ts) == "open"
         ]
     )
     stats["last_scan_ts"] = now_ts
@@ -5720,6 +5930,7 @@ def _extract_updates_for_rows(
     }
     llm_count = 0
     heuristic_count = 0
+    retry_available = llm_client is not None
 
     if len(inserted_rows) > 1:
         logger.info(
@@ -5737,6 +5948,11 @@ def _extract_updates_for_rows(
             profile=profile,
             settings=settings,
         )
+        if llm_payload is None and retry_available:
+            retry_available = False
+            llm_payload = _llm_extract_updates(
+                llm_client, account_id=account_id, rows=source_rows, profile=profile, settings=settings
+            )
         if llm_payload is not None:
             normalized = _normalize_extracted_payload(
                 llm_payload,
@@ -5979,7 +6195,7 @@ def _notification_candidates_from_updates(
         plans = list(updates.get("upcoming_events") or [])
         plans.sort(key=lambda row: _as_float((row or {}).get("starts_ts"), 0.0, minimum=0.0))
         for row in plans:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or row.get("status") == "canceled":
                 continue
             row_id = _text(row.get("id"))
             if not row_id:
@@ -6685,7 +6901,9 @@ def _send_notification_tests_with_settings(settings: Dict[str, Any], llm_client:
     }
 
 
-def _run_account_cycle(llm_client: Any, account: Dict[str, Any], settings: Dict[str, Any]) -> Dict[str, Any]:
+def _run_account_cycle(
+    llm_client: Any, account: Dict[str, Any], settings: Dict[str, Any], *, recover: bool = False
+) -> Dict[str, Any]:
     account_id = _text(account.get("account_id")) or _account_storage_id(account)
     person_id = _text(account.get("person_id"))
     person_name = _text(account.get("person_name")) or _people_person_name(person_id)
@@ -6733,6 +6951,10 @@ def _run_account_cycle(llm_client: Any, account: Dict[str, Any], settings: Dict[
             "open_actions_count": 0,
         }
 
+    original_profile = redis_client.get(_profile_key(profile_id))
+    original_checkpoint = redis_client.get(_cursor_key(account_id))
+    checkpoint = _mail_checkpoint(original_checkpoint)
+    max_stored = _as_int(settings.get("max_stored_emails"), 1500, minimum=100, maximum=50000)
     calendar_enabled = _as_bool(account.get("calendar_enabled"), _as_bool(settings.get("calendar_enabled"), False))
     email_configured = bool(_text(account.get("email_address")) or _text(account.get("email_password")) or _text(account.get("imap_host")))
     if calendar_enabled and not email_configured:
@@ -6740,11 +6962,10 @@ def _run_account_cycle(llm_client: Any, account: Dict[str, Any], settings: Dict[
             "ok": True,
             "account_id": account_id,
             "emails": [],
-            "max_uid_seen": _as_int(redis_client.get(_cursor_key(account_id)), 0, minimum=0),
             "skipped": "email_not_configured",
         }
     else:
-        fetch_result = _fetch_new_emails_for_account(account, settings)
+        fetch_result = _fetch_new_emails_for_account(account, settings, checkpoint=checkpoint, recover=recover)
     scan_ok = bool(fetch_result.get("ok"))
     fetch_error = _text(fetch_result.get("error"))
     fetched_rows = list(fetch_result.get("emails") or [])
@@ -6755,25 +6976,15 @@ def _run_account_cycle(llm_client: Any, account: Dict[str, Any], settings: Dict[
     parse_error_count = _as_int(fetch_result.get("parse_error_count"), 0, minimum=0)
     raw_missing_count = _as_int(fetch_result.get("raw_missing_count"), 0, minimum=0)
     fetch_non_ok = _as_int(fetch_result.get("fetch_non_ok"), 0, minimum=0)
-    max_uid_seen = _as_int(fetch_result.get("max_uid_seen"), _as_int(redis_client.get(_cursor_key(account_id)), 0, minimum=0), minimum=0)
 
     for row in fetched_rows:
         if isinstance(row, dict):
             row["person_id"] = person_id
             row["person_name"] = person_name
 
-    persisted = _persist_normalized_emails(
-        account_id,
-        fetched_rows,
-        max_stored=_as_int(settings.get("max_stored_emails"), 1500, minimum=100, maximum=50000),
-    )
-    inserted_rows = list(persisted.get("inserted") or [])
-
-    if max_uid_seen > 0:
-        try:
-            redis_client.set(_cursor_key(account_id), str(max_uid_seen))
-        except Exception:
-            pass
+    inserted_rows = _new_email_rows(account_id, fetched_rows)
+    stored_before = _history_email_count(account_id)
+    stored_after = min(max_stored, stored_before + len(inserted_rows))
 
     profile = _load_profile_for_account(account, settings)
     updates: Dict[str, List[Dict[str, Any]]] = {
@@ -6800,7 +7011,7 @@ def _run_account_cycle(llm_client: Any, account: Dict[str, Any], settings: Dict[
         updates,
         settings=settings,
         source_kind=source_kind,
-        emails_stored=_as_int(persisted.get("total_stored"), 0, minimum=0),
+        emails_stored=stored_after,
         emails_new=len(inserted_rows),
         scan_ok=scan_ok,
         error_text=fetch_error,
@@ -6808,12 +7019,12 @@ def _run_account_cycle(llm_client: Any, account: Dict[str, Any], settings: Dict[
     )
     merged_profile = _stamp_profile_owner(merged_profile, account)
 
-    calendar_result = _fetch_calendar_events_for_account(account, settings)
+    calendar_result = {} if recover else _fetch_calendar_events_for_account(account, settings)
     calendar_ok = bool(calendar_result.get("ok"))
     calendar_error = _text(calendar_result.get("error"))
     calendar_events = [row for row in list(calendar_result.get("events") or []) if isinstance(row, dict)]
     auto_add_result: Dict[str, Any] = {"ok": True, "added_count": 0, "events": [], "errors": [], "skipped": "not_enabled"}
-    if _calendar_auto_add_enabled(account, settings):
+    if not recover and _calendar_auto_add_enabled(account, settings):
         if calendar_enabled and calendar_ok:
             auto_add_result = _auto_add_email_events_to_calendar(
                 account=account,
@@ -6849,21 +7060,28 @@ def _run_account_cycle(llm_client: Any, account: Dict[str, Any], settings: Dict[
             all_calendar_events,
             settings,
             llm_client=llm_client,
+            snapshot=calendar_result,
         )
     auto_add_error_text = "; ".join(auto_add_errors)
     combined_error = "; ".join([part for part in (fetch_error, calendar_error, auto_add_error_text) if part])
     overall_ok = bool(scan_ok or (calendar_enabled and calendar_ok))
     stats = merged_profile.get("stats") if isinstance(merged_profile.get("stats"), dict) else {}
-    stats["emails_stored"] = _person_email_total(person_id, include_account_id=account_id, settings=settings)
+    stats["emails_stored"] = (
+        _person_email_total(person_id, include_account_id=account_id, settings=settings) - stored_before + stored_after
+    )
     stats["last_scan_status"] = "ok" if overall_ok and not combined_error else ("error" if combined_error else "ok")
     stats["last_error"] = combined_error
     merged_profile["stats"] = stats
-    _save_profile(profile_id, merged_profile)
+    _commit_account_scan(
+        account_id, profile_id, merged_profile, inserted_rows,
+        max_stored=max_stored, original_profile=original_profile, original_checkpoint=original_checkpoint,
+        checkpoint=None if recover else fetch_result.get("checkpoint"), recover=recover,
+    )
 
     notification_updates = {key: list(value or []) for key, value in updates.items()}
     if calendar_new_events:
         notification_updates["upcoming_events"] = list(notification_updates.get("upcoming_events") or []) + list(calendar_new_events)
-    notification_result = _send_new_update_notifications(
+    notification_result = {} if recover else _send_new_update_notifications(
         account_id=account_id,
         updates=notification_updates,
         settings=settings,
@@ -6888,7 +7106,7 @@ def _run_account_cycle(llm_client: Any, account: Dict[str, Any], settings: Dict[
         "raw_missing_count": raw_missing_count,
         "fetch_non_ok_count": fetch_non_ok,
         "inserted_count": len(inserted_rows),
-        "stored_count": _as_int(persisted.get("total_stored"), 0, minimum=0),
+        "stored_count": stored_after,
         "updated_spending": len(updates.get("spending_habits") or []),
         "updated_notes": len(updates.get("important_notes") or []),
         "updated_events": len(updates.get("upcoming_events") or []) + len(calendar_new_events),
@@ -6977,7 +7195,15 @@ def _run_cycle(llm_client: Any, settings: Dict[str, Any]) -> Dict[str, Any]:
     errors: List[str] = []
 
     for account in accounts:
-        row = _run_account_cycle(llm_client, account, settings)
+        try:
+            row = _run_account_cycle(llm_client, account, settings)
+        except Exception as exc:
+            logger.warning("[personal_core] scan could not commit for account=%s (%s)", account.get("account_id"), type(exc).__name__)
+            row = {
+                "account_id": _text(account.get("account_id")),
+                "ok": False,
+                "error": "The scan could not save its progress. The next scan will retry.",
+            }
         account_rows.append(row)
         if bool(row.get("ok")):
             ok_count += 1
@@ -7532,7 +7758,11 @@ def _aggregate_profiles(*, profile_ids: Optional[List[str]] = None) -> Dict[str,
         )
 
     upcoming_events.sort(key=lambda row: _as_float(row.get("starts_ts"), 0.0))
-    subscriptions.sort(key=lambda row: _as_float(row.get("next_charge_ts"), 0.0))
+    now_ts = time.time()
+    subscriptions.sort(key=lambda row: (
+        _subscription_status(row, now_ts=now_ts) != "active",
+        _as_float(row.get("next_charge_ts"), 0.0),
+    ))
     deliveries.sort(key=lambda row: _as_float(row.get("eta_ts"), 0.0), reverse=True)
     action_items.sort(key=lambda row: _as_float(row.get("due_ts"), 0.0))
     important_notes.sort(key=lambda row: _as_float(row.get("date_ts"), 0.0), reverse=True)
@@ -7718,9 +7948,11 @@ def _calendar_item_common(
     }
 
 
-def _personal_calendar_query(args: Dict[str, Any], *, aggregate: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _personal_calendar_query(
+    args: Dict[str, Any], *, aggregate: Optional[Dict[str, Any]] = None, bounds: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     payload = args if isinstance(args, dict) else {}
-    bounds = _calendar_query_bounds(payload)
+    bounds = bounds if bounds is not None else _calendar_query_bounds(payload)
     start_ts = _as_float(bounds.get("start_ts"), time.time(), minimum=0.0)
     end_ts = _as_float(bounds.get("end_ts"), start_ts + (7 * 86400), minimum=0.0)
     limit = _as_int(payload.get("limit") or payload.get("page_size"), 100, minimum=1, maximum=1000)
@@ -7760,8 +7992,9 @@ def _personal_calendar_query(args: Dict[str, Any], *, aggregate: Optional[Dict[s
 
     items: List[Dict[str, Any]] = []
 
+    now_ts = time.time()
     for row in list(data.get("upcoming_events") or []):
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or _text(row.get("status")) == "canceled":
             continue
         event_source = _text(row.get("source")) or "email"
         item_type = "calendar_event" if event_source == "calendar" else "email_event"
@@ -7786,7 +8019,7 @@ def _personal_calendar_query(args: Dict[str, Any], *, aggregate: Optional[Dict[s
             items.append(item)
 
     for row in list(data.get("action_items") or []):
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or _action_status(row, now_ts=now_ts) != "open":
             continue
         due_ts = _as_float(row.get("due_ts"), _parse_iso_to_ts(row.get("due_at")), minimum=0.0)
         item = _calendar_item_common(
@@ -7806,7 +8039,7 @@ def _personal_calendar_query(args: Dict[str, Any], *, aggregate: Optional[Dict[s
             items.append(item)
 
     for row in list(data.get("subscriptions") or []):
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or _subscription_status(row, now_ts=now_ts) != "active":
             continue
         charge_ts = _as_float(row.get("next_charge_ts"), _parse_iso_to_ts(row.get("next_charge_at")), minimum=0.0)
         merchant = _text(row.get("merchant")) or "Subscription"
@@ -7905,9 +8138,16 @@ def _calendar_table_rows(items: List[Dict[str, Any]], *, limit: int = 120) -> Li
             item_type = "calendar"
         elif item_type == "email_event":
             item_type = "email event"
+        timestamp = _as_float(item.get("ts"), 0.0, minimum=0.0)
+        timed_at = datetime.fromtimestamp(timestamp).astimezone().isoformat() if timestamp else ""
+        when = _text(item.get("when"))
         rows.append(
             {
-                "when": _text(item.get("when")),
+                "when": when,
+                "time_iso": timed_at,
+                "all_day": bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", when)),
+                "account_id": _text(item.get("account_id")),
+                "calendar_name": _text(item.get("calendar_name")),
                 "type": item_type or "item",
                 "title": _text(item.get("title")),
                 "source": _text(item.get("source")),
@@ -8385,7 +8625,7 @@ def _upcoming_events_for_prompt(*, days: int, limit: int, profile_ids: Optional[
     for account_id in list(profile_ids or _all_profile_ids()):
         profile = _load_profile(account_id)
         for row in profile.get("upcoming_events") if isinstance(profile.get("upcoming_events"), list) else []:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or _text(row.get("status")) == "canceled":
                 continue
             starts_ts = _as_float(row.get("starts_ts"), 0.0, minimum=0.0)
             if starts_ts <= 0 or starts_ts < start_ts or starts_ts > end_ts:
@@ -8401,13 +8641,14 @@ def _upcoming_events_for_prompt(*, days: int, limit: int, profile_ids: Optional[
 def _open_deliveries_for_prompt(*, limit: int, profile_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     max_items = max(1, int(limit))
     rows: List[Dict[str, Any]] = []
+    now_ts = time.time()
     for account_id in list(profile_ids or _all_profile_ids()):
         profile = _load_profile(account_id)
         for row in profile.get("deliveries") if isinstance(profile.get("deliveries"), list) else []:
             if not isinstance(row, dict):
                 continue
             status = _slug(row.get("status"), default="update")
-            if status == "delivered":
+            if status == "delivered" or _delivery_is_stale(_repair_delivery_row_fields(row), now_ts=now_ts):
                 continue
             row_copy = dict(row)
             row_copy["account_id"] = account_id
@@ -8427,7 +8668,7 @@ def _due_actions_for_prompt(*, days: int, limit: int, profile_ids: Optional[List
         for row in profile.get("action_items") if isinstance(profile.get("action_items"), list) else []:
             if not isinstance(row, dict):
                 continue
-            status = _slug(row.get("status"), default="open")
+            status = _action_status(row, now_ts=now_ts)
             if status != "open":
                 continue
             due_ts = _as_float(row.get("due_ts"), 0.0, minimum=0.0)
@@ -8449,9 +8690,9 @@ def _upcoming_subscriptions_for_prompt(*, days: int, limit: int, profile_ids: Op
     for account_id in list(profile_ids or _all_profile_ids()):
         profile = _load_profile(account_id)
         for row in profile.get("subscriptions") if isinstance(profile.get("subscriptions"), list) else []:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or _subscription_status(row, now_ts=now_ts) != "active":
                 continue
-            charge_ts = _as_float(row.get("next_charge_ts"), 0.0, minimum=0.0)
+            charge_ts = _as_float(row.get("next_charge_ts"), _parse_iso_to_ts(row.get("next_charge_at")), minimum=0.0)
             if charge_ts <= 0 or charge_ts > end_ts:
                 continue
             row_copy = dict(row)
@@ -8971,7 +9212,7 @@ def _tool_personal_plans(args: Dict[str, Any]) -> Dict[str, Any]:
     for aid in _tool_selected_accounts(account_id, person_id):
         profile = _load_profile(aid)
         for row in profile.get("upcoming_events") if isinstance(profile.get("upcoming_events"), list) else []:
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or (_text(row.get("status")) == "canceled" and not include_past):
                 continue
             starts_ts = _as_float(row.get("starts_ts"), 0.0, minimum=0.0)
             if not include_past and starts_ts > 0 and starts_ts < now_ts:
@@ -8990,6 +9231,7 @@ def _tool_personal_plans(args: Dict[str, Any]) -> Dict[str, Any]:
                     "location": _text(row.get("location")),
                     "summary": _text(row.get("summary")),
                     "source": _text(row.get("source")) or "email",
+                    "status": _text(row.get("status")),
                     "calendar_name": _text(row.get("calendar_name")),
                 }
             )
@@ -9032,7 +9274,8 @@ def _tool_personal_subscriptions(args: Dict[str, Any]) -> Dict[str, Any]:
             if not isinstance(row, dict):
                 continue
             charge_ts = _as_float(row.get("next_charge_ts"), 0.0, minimum=0.0)
-            if not include_past and charge_ts > 0 and charge_ts < now_ts:
+            status = _subscription_status(row, now_ts=now_ts)
+            if not include_past and status != "active":
                 continue
             if end_ts > 0 and charge_ts > 0 and charge_ts > end_ts:
                 continue
@@ -9045,6 +9288,7 @@ def _tool_personal_subscriptions(args: Dict[str, Any]) -> Dict[str, Any]:
                     "cadence": _text(row.get("cadence")) or "unknown",
                     "next_charge_at": _text(row.get("next_charge_at")) or _iso_from_ts(charge_ts),
                     "next_charge_ts": charge_ts,
+                    "status": status,
                 }
             )
 
@@ -9150,7 +9394,7 @@ def _tool_personal_actions(args: Dict[str, Any]) -> Dict[str, Any]:
         for row in profile.get("action_items") if isinstance(profile.get("action_items"), list) else []:
             if not isinstance(row, dict):
                 continue
-            status = _slug(row.get("status"), default="open")
+            status = _action_status(row, now_ts=now_ts)
             if not include_done and status != "open":
                 continue
             due_ts = _as_float(row.get("due_ts"), 0.0, minimum=0.0)
@@ -9467,7 +9711,7 @@ def _refresh_profile_stats(profile: Dict[str, Any]) -> Dict[str, Any]:
         [
             row
             for row in list(updated.get("action_items") or [])
-            if isinstance(row, dict) and _slug(row.get("status"), default="open") == "open"
+            if isinstance(row, dict) and _action_status(row, now_ts=time.time()) == "open"
         ]
     )
     updated["stats"] = stats
@@ -9479,10 +9723,12 @@ def _personal_scan_settings_form(settings: Dict[str, Any], linked_accounts: List
     return {
         "id": "__personal_scan_settings__",
         "group": "settings",
-        "title": "Scan & Profile Settings",
+        "title": "Scanning & storage",
+        "hide_core_key": True,
+        "field_layout": "sections",
         "subtitle": "Polling, storage limits, and prompt context depth.",
         "save_action": "personal_save_scan_settings",
-        "save_label": "Save Settings",
+        "save_label": "Save scan settings",
         "summary_rows": [
             {"label": "Configured Accounts", "value": str(len(linked_accounts))},
             {"label": "Unlinked Accounts", "value": str(unlinked_count)},
@@ -9516,12 +9762,16 @@ def _personal_scan_settings_form(settings: Dict[str, Any], linked_accounts: List
                         "key": "min_confidence",
                         "label": "Min Confidence",
                         "type": "number",
+                        "min": 0,
+                        "max": 1,
+                        "step": 0.01,
                         "value": _as_float(settings.get("min_confidence"), 0.62, minimum=0.0, maximum=1.0),
                     },
                 ],
             },
             {
-                "label": "Storage",
+                "label": "Storage limits",
+                "collapsible": True,
                 "inline": True,
                 "fields": [
                     {
@@ -9547,24 +9797,6 @@ def _personal_scan_settings_form(settings: Dict[str, Any], linked_accounts: List
                         "label": "Max Events",
                         "type": "number",
                         "value": _as_int(settings.get("max_event_entries"), 260, minimum=20, maximum=2000),
-                    },
-                ],
-            },
-            {
-                "label": "Prompt Context",
-                "inline": True,
-                "fields": [
-                    {
-                        "key": "prompt_upcoming_days",
-                        "label": "Upcoming Days",
-                        "type": "number",
-                        "value": _as_int(settings.get("prompt_upcoming_days"), 45, minimum=1, maximum=365),
-                    },
-                    {
-                        "key": "prompt_upcoming_limit",
-                        "label": "Event Limit",
-                        "type": "number",
-                        "value": _as_int(settings.get("prompt_upcoming_limit"), 8, minimum=1, maximum=50),
                     },
                 ],
             },
@@ -9620,7 +9852,7 @@ def _account_form_sections(
         [
             {
                 "key": "person_id",
-                "label": "Master User",
+                "label": "Person in Tater",
                 "type": "select",
                 "value": person_id,
                 "options": people_options,
@@ -9654,12 +9886,18 @@ def _account_form_sections(
                 },
                 {
                     "key": "email_password",
-                    "label": "Email App Password",
-                    "type": "text",
+                    "label": "Email app password",
+                    "type": "password",
                     "value": "",
                     "placeholder": "Saved" if email_password_saved else "",
                     "description": password_help,
                 },
+            ],
+        },
+        {
+            "label": "Mail server settings",
+            "collapsible": True,
+            "fields": [
                 {
                     "key": "mailbox",
                     "label": "Mailbox",
@@ -9714,8 +9952,8 @@ def _account_form_sections(
                 },
                 {
                     "key": "calendar_password",
-                    "label": "Calendar App Password",
-                    "type": "text",
+                    "label": "Calendar app password",
+                    "type": "password",
                     "value": "",
                     "placeholder": "Saved" if calendar_password_saved else "",
                     "description": calendar_password_help,
@@ -9742,7 +9980,8 @@ def _account_form_sections(
             ],
         },
         {
-            "label": "Calendar Limits",
+            "label": "Calendar limits",
+            "collapsible": True,
             "inline": True,
             "fields": [
                 {
@@ -9772,7 +10011,7 @@ def _account_form_sections(
             ],
         },
         {
-            "label": "Diagnostics",
+            "label": "Connection test",
             "inline": True,
             "fields": [
                 {
@@ -9801,7 +10040,9 @@ def _personal_add_account_form(people_options: List[Dict[str, str]]) -> Dict[str
     }
     return {
         "id": "__personal_add_account__",
-        "title": "Add Email / Calendar Account",
+        "title": "Add email or calendar",
+        "hide_core_key": True,
+        "field_layout": "sections",
         "group": "account_create",
         "subtitle": "Create an account row and optionally link it to a master People profile.",
         "save_action": "personal_add_account",
@@ -9820,9 +10061,19 @@ def _personal_account_form(account: Dict[str, Any], people_options: List[Dict[st
     source = _text(account.get("account_source")) or "account"
     form = {
         "id": f"personal_account:{source}:{_as_int(account.get('account_index'), -1, minimum=-1)}:{account_id}",
-        "title": f"Account: {email_label}",
+        "title": email_label,
+        "account_id": account_id,
+        "hide_core_key": True,
+        "field_layout": "sections",
+        "quick_run_field": "account_test_target",
         "group": "account_current",
-        "subtitle": f"{_provider_key(account.get('provider'), default='imap')} - {account_id}",
+        "subtitle": " · ".join((
+            next(
+                (option["label"] for option in _PERSONAL_PROVIDER_OPTIONS if option["value"] == _provider_key(account.get("provider"))),
+                "IMAP",
+            ),
+            person_name or "Unlinked",
+        )),
         "save_action": "personal_save_account",
         "save_label": "Save Account",
         "run_action": "personal_test_account",
@@ -9835,6 +10086,13 @@ def _personal_account_form(account: Dict[str, Any], people_options: List[Dict[st
         ],
         "sections": _account_form_sections(account, people_options=people_options, mode="edit"),
     }
+    if _text(account.get("email_address")):
+        form["actions"] = [{
+            "action": "personal_recover_mail",
+            "label": "Recover recent mail",
+            "tone": "muted",
+            "tooltip": "Check up to 300 messages from the past 7 days for missed mail. Recovery keeps your usual scan position and skips notifications and calendar writes.",
+        }]
     if source == "extra":
         form.update(
             {
@@ -9873,6 +10131,7 @@ def _parse_profile_item_selector(selector: Any) -> Tuple[str, str, str]:
 
 def _cleanup_item_forms(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
     forms: List[Dict[str, Any]] = []
+    now_ts = time.time()
 
     def _append(
         *,
@@ -9887,21 +10146,32 @@ def _cleanup_item_forms(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
         item_id = _text(row.get("id"))
         if not profile_id or not item_id:
             return
-        forms.append(
-            {
-                "id": _profile_item_selector(profile_id=profile_id, item_type=item_type, item_id=item_id),
-                "title": title,
-                "group": group,
-                "subtitle": subtitle,
-                "summary_rows": summary_rows + [
-                    {"label": "Profile", "value": profile_id},
-                    {"label": "Item ID", "value": item_id},
-                ],
-                "remove_action": "personal_remove_profile_item",
-                "remove_label": "Delete",
-                "remove_confirm": f"Delete this {item_type} from Personal Core?",
-            }
-        )
+        form = {
+            "id": _profile_item_selector(profile_id=profile_id, item_type=item_type, item_id=item_id),
+            "title": title,
+            "group": group,
+            "subtitle": subtitle,
+            "hide_core_key": True,
+            "summary_rows": summary_rows + [
+                {"label": "Source", "value": _calendar_display_name(row.get("calendar_name")) if row.get("source") == "calendar" else "Email"},
+                {"label": "Last updated", "value": _iso_from_ts(row.get("source_updated_ts") or row.get("last_seen_ts")) or "Unknown"},
+                {"label": "Profile", "value": profile_id},
+                {"label": "Item ID", "value": item_id},
+            ],
+            "remove_action": "personal_remove_profile_item",
+            "remove_label": "Remove from Personal Core",
+            "remove_confirm": f"Delete this {item_type} from Personal Core?",
+        }
+        if item_type == "action":
+            status = _action_status(row, now_ts=now_ts)
+            form["actions"] = (
+                [
+                    {"action": "personal_complete_action", "label": "Mark done"},
+                    {"action": "personal_dismiss_action", "label": "Dismiss", "tone": "muted"},
+                ]
+                if status == "open" else [{"action": "personal_reopen_action", "label": "Reopen"}]
+            )
+        forms.append(form)
 
     for row in list(aggregate.get("spending_habits") or [])[:120]:
         if not isinstance(row, dict):
@@ -9925,13 +10195,14 @@ def _cleanup_item_forms(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
             continue
         _append(
             item_type="event",
-            group="cleanup_plans",
+            group="cleanup_archive" if row.get("status") == "canceled" else "cleanup_plans",
             row=row,
             title=_text(row.get("title")) or "Upcoming event",
             subtitle=f"{_text(row.get('starts_at')) or _iso_from_ts(row.get('starts_ts'))} · {_text(row.get('kind')) or 'event'}",
             summary_rows=[
                 {"label": "Location", "value": _text(row.get("location")) or "n/a"},
                 {"label": "Person", "value": _text(row.get("person_name")) or "n/a"},
+                {"label": "Status", "value": _text(row.get("status") or "confirmed").title()},
             ],
         )
 
@@ -9940,11 +10211,12 @@ def _cleanup_item_forms(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
             continue
         _append(
             item_type="subscription",
-            group="cleanup_subscriptions",
+            group="cleanup_subscriptions" if _subscription_status(row, now_ts=now_ts) == "active" else "cleanup_archive",
             row=row,
             title=_text(row.get("merchant")) or "Subscription",
             subtitle=f"{_text(row.get('cadence')) or 'unknown'} · next {_text(row.get('next_charge_at')) or 'n/a'}",
             summary_rows=[
+                {"label": "Status", "value": _subscription_status(row, now_ts=now_ts).title()},
                 {"label": "Plan", "value": _text(row.get("plan")) or "n/a"},
                 {"label": "Amount", "value": f"{_text(row.get('currency')) or 'USD'} {_as_float(row.get('amount'), 0.0, minimum=0.0):.2f}"},
             ],
@@ -9973,10 +10245,10 @@ def _cleanup_item_forms(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
             continue
         _append(
             item_type="action",
-            group="cleanup_actions",
+            group="cleanup_actions" if _action_status(row, now_ts=now_ts) == "open" else "cleanup_archive",
             row=row,
             title=_text(row.get("title")) or "Action item",
-            subtitle=f"{_text(row.get('kind')) or 'task'} · {_text(row.get('status')) or 'open'}",
+            subtitle=f"{_text(row.get('kind')) or 'task'} · {_action_status(row, now_ts=now_ts)}",
             summary_rows=[
                 {"label": "Due", "value": _text(row.get("due_at")) or "n/a"},
                 {"label": "Summary", "value": _clean_text_blob(row.get("summary"), max_chars=120) or "n/a"},
@@ -9998,6 +10270,17 @@ def _cleanup_item_forms(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
         )
 
     return forms
+
+
+def _agenda_range(midnight: datetime, days: int) -> Dict[str, Any]:
+    next_midnight = midnight + timedelta(days=days)
+    return {
+        "range": "day" if days == 1 else "week",
+        "start_ts": midnight.timestamp(),
+        "end_ts": next_midnight.timestamp() - 1,
+        "date_from": midnight.date().isoformat(),
+        "date_to": (next_midnight.date() - timedelta(days=1)).isoformat(),
+    }
 
 
 def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[str, Any]:
@@ -10070,6 +10353,7 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
                 "amount": round(_as_float(row.get("amount"), 0.0, minimum=0.0), 2),
                 "cadence": _text(row.get("cadence")) or "unknown",
                 "next_charge": _text(row.get("next_charge_at")) or "n/a",
+                "status": _subscription_status(row, now_ts=time.time()).title(),
                 "account": _text(row.get("account_id")),
             }
         )
@@ -10089,7 +10373,11 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
         )
 
     action_table_rows = []
-    for row in action_rows[:80]:
+    for row in action_rows:
+        if _action_status(row, now_ts=time.time()) != "open":
+            continue
+        if len(action_table_rows) >= 80:
+            break
         action_table_rows.append(
             {
                 "title": _text(row.get("title")),
@@ -10210,20 +10498,80 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
             + f"notify_services={', '.join(ha_services_selected) if ha_services_selected else 'none'}"
         )
 
-    people_rows = _people_person_rows()
     people_options = _people_person_options()
     linked_accounts = _resolve_accounts(settings)
-    calendar_today = _personal_calendar_query({"range": "today", "limit": 100}, aggregate=aggregate)
-    calendar_week = _personal_calendar_query({"range": "week", "limit": 250}, aggregate=aggregate)
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    calendar_today = _personal_calendar_query({"limit": 100}, aggregate=aggregate, bounds=_agenda_range(midnight, 1))
+    calendar_week = _personal_calendar_query({"limit": 250}, aggregate=aggregate, bounds=_agenda_range(midnight, 7))
     calendar_today_rows = _calendar_table_rows(list(calendar_today.get("items") or []), limit=100)
     calendar_week_rows = _calendar_table_rows(list(calendar_week.get("items") or []), limit=160)
+    account_labels = {
+        _text(account.get("account_id")): (
+            _mask_email(account.get("email_address")) or _mask_email(account.get("calendar_username"))
+        )
+        for account in linked_accounts
+    }
+    for row in calendar_today_rows + calendar_week_rows:
+        row["account_label"] = account_labels.get(row.pop("account_id"), "")
     calendar_week_counts = calendar_week.get("counts_by_type") if isinstance(calendar_week.get("counts_by_type"), dict) else {}
+
+    agenda_followups = [
+        {
+            "group": "deliveries",
+            "label": "Deliveries",
+            "count": _as_int(aggregate.get("open_deliveries"), 0, minimum=0),
+            "detail": next(
+                (row["title"] for row in calendar_week_rows if row["type"] == "delivery"),
+                "",
+            ),
+            "icon": "package",
+        },
+        {
+            "group": "actions",
+            "label": "Action items",
+            "count": _as_int(aggregate.get("open_actions"), 0, minimum=0),
+            "detail": next(
+                (row["title"] for row in calendar_week_rows if row["type"] == "action"),
+                "",
+            ),
+            "icon": "check",
+        },
+        {
+            "group": "subscriptions",
+            "label": "Subscriptions",
+            "count": sum(_subscription_status(row, now_ts=time.time()) == "active" for row in subscriptions_rows),
+            "detail": next(
+                (row["title"] for row in calendar_week_rows if row["type"] == "subscription"),
+                "",
+            ),
+            "icon": "refresh",
+        },
+    ]
+
+    overview_lines.extend([
+        f"Agenda items today: {calendar_today.get('item_count', 0)}",
+        f"Agenda items in the next 7 days: {calendar_week.get('item_count', 0)}",
+        f"Calendar events in that range: {calendar_week_counts.get('calendar_event', 0)}",
+        f"Email events in that range: {calendar_week_counts.get('email_event', 0)}",
+        f"Action items in that range: {calendar_week_counts.get('action', 0)}",
+    ])
 
     forms = [
         {
             "id": "__personal_calendar__",
-            "title": "Calendar",
+            "title": "Agenda",
             "group": "calendar_dashboard",
+            "hide_core_key": True,
+            "run_action": "personal_run_tool",
+            "run_label": "Scan now",
+            "fields": [{"key": "tool_action", "type": "hidden", "value": "run_scan_now"}],
+            "agenda": {
+                "today": calendar_today.get("date_from"),
+                "through": calendar_week.get("date_to"),
+                "timezone_label": "Tater local time",
+                "last_scan": _text(cycle_stats.get("last_run_text")),
+                "followups": agenda_followups,
+            },
             "subtitle": "Stored calendar events, email-derived plans, actions, subscriptions, and deliveries.",
             "summary_rows": [
                 {"label": "Today", "value": str(_as_int(calendar_today.get("item_count"), 0, minimum=0))},
@@ -10267,195 +10615,233 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
                 },
             ],
         },
+    ]
+    overview_sections = [
         {
-            "id": "__personal_overview__",
-            "title": "Overview + Insights",
-            "group": "overview_dashboard",
-            "subtitle": "Email and calendar profile stats, spending patterns, and upcoming events.",
-            "sections": [
+            "label": "Summary",
+            "group": "diagnostics",
+            "fields": [
                 {
-                    "label": "Summary",
-                    "fields": [
-                        {
-                            "key": "summary_text",
-                            "label": "Snapshot",
-                            "type": "textarea",
-                            "value": "\n".join(overview_lines),
-                        }
-                    ],
+                    "key": "summary_text",
+                    "label": "Snapshot",
+                    "type": "textarea",
+                    "value": "\n".join(overview_lines),
+                    "read_only": True,
+                }
+            ],
+        },
+        {
+            "label": "Merchant spending",
+            "group": "spending",
+            "inline": True,
+            "fields": [
+                {
+                    "key": "merchant_chart",
+                    "label": "Top Merchants by Spend",
+                    "type": "bar_chart",
+                    "points": merchant_points,
                 },
                 {
-                    "label": "Spending",
-                    "inline": True,
-                    "fields": [
-                        {
-                            "key": "merchant_chart",
-                            "label": "Top Merchants by Spend",
-                            "type": "bar_chart",
-                            "points": merchant_points,
-                        },
-                        {
-                            "key": "monthly_spend_chart",
-                            "label": "Monthly Spend (6 months)",
-                            "type": "bar_chart",
-                            "points": monthly_points,
-                        },
-                        {
-                            "key": "merchant_table",
-                            "label": "Merchant Ranking",
-                            "type": "table",
-                            "columns": _table_columns(["rank", "merchant", "amount"], ["Rank", "Merchant", "Spend"]),
-                            "rows": merchant_table_rows,
-                        },
-                    ],
-                },
-                {
-                    "label": "Upcoming Plans",
-                    "inline": True,
-                    "fields": [
-                        {
-                            "key": "events_table",
-                            "label": "Upcoming Events",
-                            "type": "table",
-                            "columns": _table_columns(
-                                ["when", "title", "kind", "location", "account"],
-                                ["When", "Title", "Kind", "Location", "Account"],
-                            ),
-                            "rows": events_table_rows,
-                        }
-                    ],
-                },
-                {
-                    "label": "Accounts",
-                    "inline": True,
-                    "fields": [
-                        {
-                            "key": "accounts_table",
-                            "label": "Account Status",
-                            "type": "table",
-                            "columns": _table_columns(
-                                ["account_id", "email", "person", "emails", "calendar", "calendar_auto_add", "events", "subscriptions", "deliveries_open", "actions_open", "spend_total", "last_scan", "status", "error"],
-                                ["Account", "Email", "Person", "Emails", "Calendar", "Auto Add", "Events", "Subs", "Deliveries", "Actions", "Spend", "Last Scan", "Status", "Error"],
-                            ),
-                            "rows": accounts_table_rows,
-                        }
-                    ],
-                },
-                {
-                    "label": "Subscriptions",
-                    "inline": True,
-                    "fields": [
-                        {
-                            "key": "subscriptions_table",
-                            "label": "Recurring Charges",
-                            "type": "table",
-                            "columns": _table_columns(
-                                ["merchant", "plan", "amount", "cadence", "next_charge", "account"],
-                                ["Merchant", "Plan", "Amount", "Cadence", "Next Charge", "Account"],
-                            ),
-                            "rows": subscriptions_table_rows,
-                        }
-                    ],
-                },
-                {
-                    "label": "Deliveries + Action Items",
-                    "inline": True,
-                    "fields": [
-                        {
-                            "key": "deliveries_table",
-                            "label": "Delivery Tracking",
-                            "type": "table",
-                            "columns": _table_columns(
-                                ["carrier", "item", "order_number", "tracking", "status", "eta", "account"],
-                                ["Carrier", "Item", "Order #", "Tracking", "Status", "ETA", "Account"],
-                            ),
-                            "rows": deliveries_table_rows,
-                        },
-                        {
-                            "key": "actions_table",
-                            "label": "Open Action Items",
-                            "type": "table",
-                            "columns": _table_columns(
-                                ["title", "kind", "due", "status", "account"],
-                                ["Title", "Kind", "Due", "Status", "Account"],
-                            ),
-                            "rows": action_table_rows,
-                        },
-                    ],
-                },
-                {
-                    "label": "Important Notes",
-                    "inline": True,
-                    "fields": [
-                        {
-                            "key": "notes_table",
-                            "label": "Important Notes",
-                            "type": "table",
-                            "columns": _table_columns(
-                                ["date", "title", "kind", "summary", "account"],
-                                ["Date", "Title", "Kind", "Summary", "Account"],
-                            ),
-                            "rows": notes_table_rows,
-                        }
-                    ],
+                    "key": "merchant_table",
+                    "label": "Merchant Ranking",
+                    "type": "table",
+                    "columns": _table_columns(["rank", "merchant", "amount"], ["Rank", "Merchant", "Spend"]),
+                    "rows": merchant_table_rows,
                 },
             ],
-        }
+        },
+        {
+            "label": "Upcoming Plans",
+            "group": "diagnostics",
+            "inline": True,
+            "fields": [
+                {
+                    "key": "events_table",
+                    "label": "Upcoming Events",
+                    "type": "table",
+                    "columns": _table_columns(
+                        ["when", "title", "kind", "location", "account"],
+                        ["When", "Title", "Kind", "Location", "Account"],
+                    ),
+                    "rows": events_table_rows,
+                }
+            ],
+        },
+        {
+            "label": "Accounts",
+            "group": "diagnostics",
+            "inline": True,
+            "fields": [
+                {
+                    "key": "accounts_table",
+                    "label": "Account Status",
+                    "type": "table",
+                    "columns": _table_columns(
+                        ["account_id", "email", "person", "emails", "calendar", "calendar_auto_add", "events", "subscriptions", "deliveries_open", "actions_open", "spend_total", "last_scan", "status", "error"],
+                        ["Account", "Email", "Person", "Emails", "Calendar", "Auto Add", "Events", "Subs", "Deliveries", "Actions", "Spend", "Last Scan", "Status", "Error"],
+                    ),
+                    "rows": accounts_table_rows,
+                }
+            ],
+        },
+        {
+            "label": "Subscriptions",
+            "group": "subscriptions",
+            "inline": True,
+            "fields": [
+                {
+                    "key": "subscriptions_table",
+                    "label": "Recurring Charges",
+                    "type": "table",
+                    "columns": _table_columns(
+                        ["merchant", "plan", "amount", "cadence", "next_charge", "status", "account"],
+                        ["Merchant", "Plan", "Amount", "Cadence", "Next Charge", "Status", "Account"],
+                    ),
+                    "rows": subscriptions_table_rows,
+                }
+            ],
+        },
+        {
+            "label": "Delivery tracking",
+            "group": "deliveries",
+            "inline": True,
+            "fields": [
+                {
+                    "key": "deliveries_table",
+                    "label": "Delivery Tracking",
+                    "type": "table",
+                    "columns": _table_columns(
+                        ["carrier", "item", "order_number", "tracking", "status", "eta", "account"],
+                        ["Carrier", "Item", "Order #", "Tracking", "Status", "ETA", "Account"],
+                    ),
+                    "rows": deliveries_table_rows,
+                },
+            ],
+        },
+        {
+            "label": "Open action items",
+            "group": "actions",
+            "inline": True,
+            "fields": [
+                {
+                    "key": "actions_table",
+                    "label": "Open Action Items",
+                    "type": "table",
+                    "columns": _table_columns(
+                        ["title", "kind", "due", "status", "account"],
+                        ["Title", "Kind", "Due", "Status", "Account"],
+                    ),
+                    "rows": action_table_rows,
+                },
+            ],
+        },
+        {
+            "label": "Important Notes",
+            "group": "actions",
+            "inline": True,
+            "fields": [
+                {
+                    "key": "notes_table",
+                    "label": "Important Notes",
+                    "type": "table",
+                    "columns": _table_columns(
+                        ["date", "title", "kind", "summary", "account"],
+                        ["Date", "Title", "Kind", "Summary", "Account"],
+                    ),
+                    "rows": notes_table_rows,
+                }
+            ],
+        },
+        {
+            "label": "Monthly spending trend",
+            "group": "spending",
+            "collapsible": True,
+            "fields": [
+                {
+                    "key": "monthly_spend_chart",
+                    "label": "Monthly Spend (6 months)",
+                    "type": "bar_chart",
+                    "points": monthly_points,
+                },
+            ],
+        },
     ]
+    forms.append({
+        "id": "__personal_overview__",
+        "group": "overview_dashboard",
+        "title": "Overview + Insights",
+        "hide_core_key": True,
+        "preview_layout": "sections",
+        "summary_rows": [
+            {"label": "Observed in the last 30 days", "value": f"${_as_float(aggregate.get('total_spending_30d'), 0.0, minimum=0.0):.2f}"},
+            {"label": "All recorded spending", "value": f"${_as_float(aggregate.get('total_spending'), 0.0, minimum=0.0):.2f}"},
+        ],
+        "sections": overview_sections,
+    })
     forms.append(_personal_scan_settings_form(settings, linked_accounts))
     forms.append(_personal_add_account_form(people_options))
     for account in linked_accounts:
         if _text(account.get("account_id")):
             forms.append(_personal_account_form(account, people_options))
-    if not linked_accounts:
-        forms.append(
-            {
-                "id": "__personal_people_empty__",
-                "title": "No Accounts Yet",
-                "group": "account_current",
-                "subtitle": "Add an inbox or calendar account, then link it to a master People profile.",
-                "summary_rows": [
-                    {"label": "Status", "value": "Waiting for account setup"},
-                ],
-            }
-        )
     forms.append(
         {
             "id": "__personal_prompt_controls__",
             "group": "prompt",
-            "title": "Prompt Injection Controls",
+            "title": "Assistant context",
+            "hide_core_key": True,
+            "field_layout": "sections",
             "subtitle": "Enable or disable Personal Core prompt context by portal.",
             "save_action": "personal_save_prompt_controls",
-            "save_label": "Save Prompt Controls",
+            "save_label": "Save context settings",
+            "field_group_label": "Portals",
             "fields": [
                 {
                     "key": "prompt_include_discord",
-                    "label": "Inject Into Discord",
+                    "label": "Discord",
                     "type": "checkbox",
                     "value": _as_bool(settings.get("prompt_include_discord"), False),
                 },
                 {
                     "key": "prompt_include_irc",
-                    "label": "Inject Into IRC",
+                    "label": "IRC",
                     "type": "checkbox",
                     "value": _as_bool(settings.get("prompt_include_irc"), False),
                 },
                 {
                     "key": "prompt_include_telegram",
-                    "label": "Inject Into Telegram",
+                    "label": "Telegram",
                     "type": "checkbox",
                     "value": _as_bool(settings.get("prompt_include_telegram"), False),
                 },
                 {
                     "key": "prompt_include_matrix",
-                    "label": "Inject Into Matrix",
+                    "label": "Matrix",
                     "type": "checkbox",
                     "value": _as_bool(settings.get("prompt_include_matrix"), False),
                 },
             ],
             "sections": [
                 {
-                    "label": "Current Injected Prompt Example",
+                    "label": "Context limits",
+                    "inline": True,
+                    "fields": [
+                        {
+                            "key": "prompt_upcoming_days",
+                            "label": "Upcoming days to include",
+                            "type": "number",
+                            "value": _as_int(settings.get("prompt_upcoming_days"), 45, minimum=1, maximum=365),
+                        },
+                        {
+                            "key": "prompt_upcoming_limit",
+                            "label": "Maximum events",
+                            "type": "number",
+                            "value": _as_int(settings.get("prompt_upcoming_limit"), 8, minimum=1, maximum=50),
+                        },
+                    ],
+                },
+                {
+                    "label": "Prompt preview",
+                    "collapsible": True,
                     "fields": [
                         {
                             "key": "prompt_preview_table",
@@ -10473,10 +10859,13 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
         {
             "id": "__personal_notification_controls__",
             "group": "notifications",
-            "title": "Notification Controls",
+            "title": "Notifications",
+            "hide_core_key": True,
+            "field_layout": "columns",
+            "field_group_label": "What to send",
             "subtitle": "Send proactive personal updates for newly detected deliveries, spending, and plans.",
             "save_action": "personal_save_notification_controls",
-            "save_label": "Save Notification Controls",
+            "save_label": "Save notifications",
             "run_action": "personal_send_notification_test",
             "run_label": "Send Test Notifications",
             "fields": [
@@ -10488,19 +10877,19 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
                 },
                 {
                     "key": "notify_on_deliveries",
-                    "label": "Notify On New Deliveries",
+                    "label": "New deliveries",
                     "type": "checkbox",
                     "value": _as_bool(settings.get("notify_on_deliveries"), True),
                 },
                 {
                     "key": "notify_on_spending",
-                    "label": "Notify On New Spending",
+                    "label": "New spending",
                     "type": "checkbox",
                     "value": _as_bool(settings.get("notify_on_spending"), True),
                 },
                 {
                     "key": "notify_on_plans",
-                    "label": "Notify On New Upcoming Plans",
+                    "label": "New upcoming plans",
                     "type": "checkbox",
                     "value": _as_bool(settings.get("notify_on_plans"), True),
                 },
@@ -10513,12 +10902,13 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
             ],
             "sections": [
                 {
-                    "label": "Destination",
+                    "label": "Where to send them",
                     "fields": [
                         {
                             "key": "notification_extra_destinations",
-                            "label": "Additional Portal Destinations",
+                            "label": "Portal destinations",
                             "type": "multiselect",
+                            "presentation": "cards",
                             "description": "Select one or more notifier destinations across any portal.",
                             "options": all_destination_options,
                             "value": selected_destination_values,
@@ -10526,7 +10916,8 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
                     ],
                 },
                 {
-                    "label": "Home Assistant Specific",
+                    "label": "Home Assistant destinations",
+                    "collapsible": True,
                     "fields": [
                         {
                             "key": "notification_ha_api_notification",
@@ -10544,13 +10935,21 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
                     ],
                 },
                 {
-                    "label": "Current Route Preview",
+                    "label": "Route preview",
                     "fields": [
                         {
                             "key": "notification_route_preview",
                             "label": "Preview",
                             "type": "textarea",
                             "value": "\n".join(route_preview_lines),
+                            "selection_preview": {
+                                "enabled_key": "notifications_enabled",
+                                "choices_key": "notification_extra_destinations",
+                                "empty_text": "Choose a destination.",
+                                "disabled_text": "Notifications paused.",
+                            },
+                            "read_only": True,
+                            "hide_label": True,
                         }
                     ],
                 },
@@ -10558,170 +10957,107 @@ def _ui_payload(aggregate: Dict[str, Any], cycle_stats: Dict[str, Any]) -> Dict[
         }
     )
     forms.extend(_cleanup_item_forms(aggregate))
+    forms.extend([
+        {
+            "id": "__personal_remove_event__",
+            "group": "cleanup_by_id",
+            "title": "Remove event by ID",
+            "subtitle": "Remove an event using the account and event IDs from its stored record.",
+            "hide_core_key": True,
+            "save_action": "personal_run_tool",
+            "save_label": "Remove event",
+            "save_tone": "danger",
+            "save_confirm": "Remove this event from Personal Core?",
+            "fields": [
+                {"key": "tool_action", "type": "hidden", "value": "remove_event"},
+                {"key": "account_id", "label": "Account ID", "type": "text"},
+                {"key": "event_id", "label": "Event ID", "type": "text"},
+            ],
+        },
+        {
+            "id": "__personal_erase_data__",
+            "group": "cleanup_data",
+            "title": "Erase Personal Core data",
+            "subtitle": "Clear saved records and scan history. Account settings stay saved. People links may need to be restored.",
+            "hide_core_key": True,
+            "save_action": "personal_run_tool",
+            "save_label": "Erase saved data",
+            "save_tone": "danger",
+            "save_requires": {"key": "confirm_text", "equals": "WIPE"},
+            "fields": [
+                {"key": "tool_action", "type": "hidden", "value": "wipe_all_personal_data"},
+                {"key": "confirm_text", "label": "Type WIPE to confirm", "type": "text", "placeholder": "WIPE"},
+            ],
+        },
+    ])
+
+    def group(key: str, label: str, item_group: str, *, listing: bool = False, empty: str = "") -> Dict[str, Any]:
+        return {
+            "key": key,
+            "label": label,
+            "item_group": item_group,
+            "selector": listing,
+            "page_size": 30 if listing else 0,
+            "empty_message": empty,
+        }
 
     return {
         "kind": "settings_manager",
-        "title": "Personal Core Manager",
+        "title": "Personal Core",
+        "workspace": CORE_WORKSPACE,
         "empty_message": "No personal inbox or calendar data found yet.",
         "default_tab": "calendar",
         "manager_tabs": [
             {
-                "key": "calendar",
-                "label": "Calendar",
-                "source": "items",
+                "key": "calendar", "label": "Agenda", "source": "items",
                 "item_group": "calendar_dashboard",
-                "empty_message": "No calendar data available.",
             },
             {
-                "key": "overview",
-                "label": "Overview",
-                "source": "items",
-                "item_group": "overview_dashboard",
-                "empty_message": "No overview data available.",
-            },
-            {
-                "key": "settings",
-                "label": "Settings",
-                "source": "items",
-                "item_group": "settings",
-                "empty_message": "No Personal Core settings available.",
-            },
-            {
-                "key": "prompt",
-                "label": "Prompt",
-                "source": "items",
-                "item_group": "prompt",
-                "empty_message": "No prompt controls available.",
-            },
-            {
-                "key": "accounts",
-                "label": "Accounts",
-                "source": "grouped_items",
+                "key": "overview", "label": "Overview", "source": "items", "item_group": "overview_dashboard",
                 "groups": [
-                    {
-                        "key": "create",
-                        "label": "Create",
-                        "item_group": "account_create",
-                        "selector": False,
-                        "empty_message": "No account creation form available.",
-                    },
-                    {
-                        "key": "current",
-                        "label": "Current Accounts",
-                        "item_group": "account_current",
-                        "selector": False,
-                        "empty_message": "No accounts configured.",
-                    },
+                    {"key": "spending", "section_group": "spending", "label": "Spending", "include_summary": True},
+                    {"key": "subscriptions", "section_group": "subscriptions", "label": "Subscriptions"},
+                    {"key": "deliveries", "section_group": "deliveries", "label": "Deliveries"},
+                    {"key": "actions", "section_group": "actions", "label": "Actions & notes"},
+                    {"key": "diagnostics", "section_group": "diagnostics", "label": "Scan activity"},
                 ],
             },
             {
-                "key": "notifications",
-                "label": "Notifications",
-                "source": "items",
+                "key": "accounts", "label": "Accounts", "source": "grouped_items",
+                "create_group": "account_create", "create_label": "Add account",
+                "groups": [
+                    group("current", "Connected accounts", "account_current", listing=True,
+                          empty="Add an inbox or calendar to get started."),
+                    group("create", "Add account", "account_create"),
+                ],
+            },
+            {
+                "key": "notifications", "label": "Notifications", "source": "items",
                 "item_group": "notifications",
-                "empty_message": "No notification controls available.",
             },
             {
-                "key": "cleanup",
-                "label": "Cleanup",
-                "source": "grouped_items",
+                "key": "settings", "label": "Settings", "source": "grouped_items",
                 "groups": [
-                    {
-                        "key": "spending",
-                        "label": "Spending",
-                        "item_group": "cleanup_spending",
-                        "selector": False,
-                        "page_size": 30,
-                        "empty_message": "No spending items available for cleanup.",
-                    },
-                    {
-                        "key": "plans",
-                        "label": "Upcoming Plans",
-                        "item_group": "cleanup_plans",
-                        "selector": False,
-                        "page_size": 30,
-                        "empty_message": "No upcoming plans available for cleanup.",
-                    },
-                    {
-                        "key": "subscriptions",
-                        "label": "Subscriptions",
-                        "item_group": "cleanup_subscriptions",
-                        "selector": False,
-                        "page_size": 30,
-                        "empty_message": "No subscriptions available for cleanup.",
-                    },
-                    {
-                        "key": "deliveries",
-                        "label": "Deliveries",
-                        "item_group": "cleanup_deliveries",
-                        "selector": False,
-                        "page_size": 30,
-                        "empty_message": "No deliveries available for cleanup.",
-                    },
-                    {
-                        "key": "actions",
-                        "label": "Actions",
-                        "item_group": "cleanup_actions",
-                        "selector": False,
-                        "page_size": 30,
-                        "empty_message": "No action items available for cleanup.",
-                    },
-                    {
-                        "key": "notes",
-                        "label": "Notes",
-                        "item_group": "cleanup_notes",
-                        "selector": False,
-                        "page_size": 30,
-                        "empty_message": "No notes available for cleanup.",
-                    },
+                    group("scan", "Scanning & storage", "settings"),
+                    group("context", "Assistant context", "prompt"),
                 ],
             },
             {
-                "key": "tools",
-                "label": "Tools",
-                "source": "add_form",
+                "key": "cleanup", "label": "Review & cleanup", "source": "grouped_items",
+                "groups": [
+                    group("spending", "Spending", "cleanup_spending", listing=True, empty="No spending records to review."),
+                    group("plans", "Plans", "cleanup_plans", listing=True, empty="No upcoming plans to review."),
+                    group("subscriptions", "Subscriptions", "cleanup_subscriptions", listing=True, empty="No subscriptions to review."),
+                    group("deliveries", "Deliveries", "cleanup_deliveries", listing=True, empty="No deliveries to review."),
+                    group("actions", "Actions", "cleanup_actions", listing=True, empty="No action items to review."),
+                    group("notes", "Notes", "cleanup_notes", listing=True, empty="No notes to review."),
+                    group("archive", "Archived", "cleanup_archive", listing=True, empty="No archived records to review."),
+                    group("data", "Erase data", "cleanup_data"),
+                    group("by_id", "Remove by ID", "cleanup_by_id"),
+                ],
             },
         ],
         "item_fields_dropdown": False,
-        "add_form": {
-            "action": "personal_run_tool",
-            "submit_label": "Run Tool",
-            "fields": [
-                {
-                    "key": "tool_action",
-                    "label": "Tool Action",
-                    "type": "select",
-                    "value": "run_scan_now",
-                    "options": [
-                        {"value": "run_scan_now", "label": "Run Personal Scan Now"},
-                        {"value": "remove_event", "label": "Remove One Event"},
-                        {"value": "wipe_all_personal_data", "label": "Wipe All Personal Core Data"},
-                    ],
-                },
-                {
-                    "key": "account_id",
-                    "label": "Account ID (for remove_event)",
-                    "type": "text",
-                    "value": "",
-                    "description": "Needed only when removing a specific event.",
-                },
-                {
-                    "key": "event_id",
-                    "label": "Event ID (for remove_event)",
-                    "type": "text",
-                    "value": "",
-                    "description": "Use event id from stored profile data.",
-                },
-                {
-                    "key": "confirm_text",
-                    "label": "Type WIPE To Confirm Full Wipe",
-                    "type": "text",
-                    "value": "",
-                    "placeholder": "WIPE",
-                    "description": "Used only for wipe action.",
-                },
-            ],
-        },
         "item_forms": forms,
     }
 
@@ -10858,6 +11194,29 @@ def _remove_profile_item(selector: Any) -> Dict[str, Any]:
     }
 
 
+def _review_personal_action(selector: Any, *, status: str) -> None:
+    profile_id, item_type, item_id = _parse_profile_item_selector(selector)
+    if not profile_id or item_type != "action" or not item_id:
+        raise ValueError("Choose an action item first.")
+    key = _profile_key(profile_id)
+    pipe = redis_client.pipeline()
+    try:
+        pipe.watch(key)
+        profile = _load_profile(profile_id)
+        item = next((row for row in profile["action_items"] if isinstance(row, dict) and _text(row.get("id")) == item_id), None)
+        if item is None:
+            raise ValueError("Action item not found.")
+        item["user_status"] = status
+        item["reviewed_ts"] = time.time()
+        profile["last_updated"] = item["reviewed_ts"]
+        profile = _refresh_profile_stats(profile)
+        pipe.multi()
+        pipe.set(key, json.dumps(profile, ensure_ascii=False))
+        pipe.execute()
+    finally:
+        pipe.reset()
+
+
 def _run_ui_tool_action(
     *,
     tool_action: Any,
@@ -10918,6 +11277,7 @@ def _save_prompt_controls(
     prompt_include_irc: Any,
     prompt_include_telegram: Any,
     prompt_include_matrix: Any,
+    context_values: Dict[str, Any],
 ) -> Dict[str, Any]:
     current = _load_settings()
     discord_enabled = _as_bool(prompt_include_discord, _as_bool(current.get("prompt_include_discord"), False))
@@ -10928,6 +11288,7 @@ def _save_prompt_controls(
     redis_client.hset(
         _PERSONAL_SETTINGS_KEY,
         mapping={
+            **_prompt_context_limits(context_values, current),
             "prompt_include_discord": "1" if discord_enabled else "0",
             "prompt_include_irc": "1" if irc_enabled else "0",
             "prompt_include_telegram": "1" if telegram_enabled else "0",
@@ -11201,6 +11562,7 @@ def handle_htmlui_tab_action(*, action: str, payload: Dict[str, Any], redis_clie
             prompt_include_irc=_value("prompt_include_irc"),
             prompt_include_telegram=_value("prompt_include_telegram"),
             prompt_include_matrix=_value("prompt_include_matrix"),
+            context_values=values,
         )
         return {
             "ok": True,
@@ -11229,6 +11591,38 @@ def handle_htmlui_tab_action(*, action: str, payload: Dict[str, Any], redis_clie
         else:
             message = f"Saved account {_text(result.get('account_id'))} with no People link."
         return {"ok": True, "message": message, "data": result}
+
+    action_statuses = {
+        "personal_complete_action": "done",
+        "personal_dismiss_action": "dismissed",
+        "personal_reopen_action": "open",
+    }
+    if action_name in action_statuses:
+        status = action_statuses[action_name]
+        _review_personal_action(_value("id"), status=status)
+        return {"ok": True, "message": f"Action item marked {status}."}
+
+    if action_name == "personal_recover_mail":
+        settings = _load_settings()
+        account_id = _text(_account_values().get("original_account_id"))
+        account = _account_lookup_by_id(settings, account_id)
+        if not account or not _text(account.get("email_address")):
+            raise ValueError("Choose a configured email account.")
+        if not _PERSONAL_TASK_LOCK.acquire(blocking=False):
+            raise ValueError("A Personal Core scan is already running. Try again when it finishes.")
+        try:
+            try:
+                llm_client = _get_primary_llm_client_from_env()
+            except Exception:
+                llm_client = None
+            result = _run_account_cycle(llm_client, account, settings, recover=True)
+        finally:
+            _PERSONAL_TASK_LOCK.release()
+        count = _as_int(result.get("inserted_count"), 0, minimum=0)
+        message = f"Recovered {count} previously unseen email(s)."
+        if result.get("error"):
+            message += " " + _text(result["error"])
+        return {"ok": bool(result.get("ok")), "message": message}
 
     if action_name == "personal_test_account":
         result = _run_account_test(_account_values())

@@ -162,6 +162,7 @@ def load_automation_core():
         module = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(module)
+        module._shared_face_identity = face_identity_stub
     finally:
         for name, previous in previous_modules.items():
             if previous is None:

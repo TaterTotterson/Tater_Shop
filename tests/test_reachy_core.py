@@ -230,7 +230,7 @@ def test_reachy_core_adds_uploaded_face_to_selected_person(monkeypatch) -> None:
     ) or {"id": identity_id, "person_id": kwargs["person_id"]}
     fake_face_identity.person_name = lambda *_args, **_kwargs: ""
     monkeypatch.setitem(sys.modules, "people", fake_people)
-    monkeypatch.setitem(sys.modules, "face_identity", fake_face_identity)
+    monkeypatch.setattr(reachy_core, "_face_identity", lambda: fake_face_identity)
 
     result = reachy_core.handle_htmlui_tab_action(
         action="reachy_face_enroll",
@@ -271,7 +271,7 @@ def test_reachy_core_rejects_face_photo_with_multiple_people(monkeypatch) -> Non
 
     fake_face_identity.recognize_image = recognize_image
     monkeypatch.setitem(sys.modules, "people", fake_people)
-    monkeypatch.setitem(sys.modules, "face_identity", fake_face_identity)
+    monkeypatch.setattr(reachy_core, "_face_identity", lambda: fake_face_identity)
 
     with pytest.raises(ValueError, match="More than one face"):
         reachy_core.handle_htmlui_tab_action(
@@ -306,7 +306,7 @@ def test_reachy_core_does_not_reassign_a_face_linked_to_another_person(monkeypat
     }
     fake_face_identity.person_name = lambda *_args, **_kwargs: "Tater Tot"
     monkeypatch.setitem(sys.modules, "people", fake_people)
-    monkeypatch.setitem(sys.modules, "face_identity", fake_face_identity)
+    monkeypatch.setattr(reachy_core, "_face_identity", lambda: fake_face_identity)
 
     with pytest.raises(ValueError, match="already linked to Tater Tot"):
         reachy_core.handle_htmlui_tab_action(
@@ -357,7 +357,7 @@ def test_reachy_core_matches_a_visible_person_with_shared_face_id(monkeypatch) -
         }
 
     fake_face_identity.recognize_image = recognize_image
-    monkeypatch.setitem(sys.modules, "face_identity", fake_face_identity)
+    monkeypatch.setattr(reachy_core, "_face_identity", lambda: fake_face_identity)
     monkeypatch.setattr(reachy_core, "_capture_face_image", lambda *_args: b"jpeg")
     monkeypatch.setattr(reachy_core, "_current_client", lambda *_args: row)
     monkeypatch.setattr(reachy_core, "_speak_face_greeting", lambda *_args: False)
@@ -407,7 +407,7 @@ def test_reachy_core_never_stores_a_multi_person_snapshot(monkeypatch) -> None:
         }
 
     fake_face_identity.recognize_image = recognize_image
-    monkeypatch.setitem(sys.modules, "face_identity", fake_face_identity)
+    monkeypatch.setattr(reachy_core, "_face_identity", lambda: fake_face_identity)
     monkeypatch.setattr(reachy_core, "_capture_face_image", lambda *_args: b"jpeg")
     monkeypatch.setattr(reachy_core, "_current_client", lambda *_args: row)
 
@@ -477,7 +477,7 @@ def test_unknown_face_completes_tracking_session_without_saving_images(
         }
 
     fake_face_identity.recognize_image = recognize_image
-    monkeypatch.setitem(sys.modules, "face_identity", fake_face_identity)
+    monkeypatch.setattr(reachy_core, "_face_identity", lambda: fake_face_identity)
     monkeypatch.setattr(reachy_core, "_capture_face_image", lambda *_args: b"jpeg")
     monkeypatch.setattr(reachy_core, "_current_client", lambda *_args: row)
 

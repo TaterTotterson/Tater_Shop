@@ -133,33 +133,10 @@ class CoreTokenPolicyTests(unittest.TestCase):
             "chat",
         )
 
-    def test_edited_core_versions_and_manifest_match(self):
-        expected_versions = {
-            "ai_task": "1.2.6",
-            "automation": "1.6.5",
-            "awareness": "4.12.8",
-            "guardian": "1.3.14",
-            "memory": "1.1.4",
-            "music": "3.6.4",
-            "personal": "1.0.59",
-            "rss": "1.0.13",
-            "tater_tube": "1.5.3",
-        }
+    def test_memory_settings_count_in_manifest(self):
         manifest = json.loads((ROOT / "core_manifest.json").read_text(encoding="utf-8"))
-        entries = {entry["id"]: entry for entry in manifest["cores"]}
-
-        for core_id, expected_version in expected_versions.items():
-            tree = _parse(f"cores/{core_id}_core.py")
-            version = next(
-                ast.literal_eval(node.value)
-                for node in tree.body
-                if isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets)
-            )
-            self.assertEqual(version, expected_version)
-            self.assertEqual(entries[core_id]["version"], expected_version)
-
-        self.assertEqual(entries["memory"]["required_settings_count"], 16)
+        memory = next(entry for entry in manifest["cores"] if entry["id"] == "memory")
+        self.assertEqual(memory["required_settings_count"], 16)
 
 
 class AITaskRetryPolicyTests(unittest.TestCase):

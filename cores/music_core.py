@@ -31,7 +31,7 @@ except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
     _get_primary_llm_client_from_env = get_llm_client_from_env
 
 
-__version__ = "3.6.6"
+__version__ = "3.6.7"
 MIN_TATER_VERSION = "99.5"
 CORE_DESCRIPTION = (
     "Connect Tater Tube Server to Tater; browse music, build AI-named recommendations from listening history, and keep "
@@ -305,6 +305,16 @@ _continuation_lock = threading.Lock()
 _continuation_started_at = 0.0
 _continuation_thread: Optional[threading.Thread] = None
 _client_continuation_lock = threading.Lock()
+
+
+def _airplay():
+    try:
+        import tater.audio.airplay as airplay
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"tater", "tater.audio", "tater.audio.airplay"}:
+            raise
+        import airplay_bridge as airplay
+    return airplay
 
 
 def _text(value: Any) -> str:
@@ -3452,9 +3462,7 @@ def _stop_target(
         pass
     if airplay_players:
         try:
-            from airplay_bridge import stop_airplay_targets
-
-            result = stop_airplay_targets(airplay_players)
+            result = _airplay().stop_airplay_targets(airplay_players)
             warnings.extend(
                 _text(value)
                 for value in list(result.get("warnings") or [])
@@ -3559,9 +3567,7 @@ def _set_target_volume(player: Dict[str, Any], volume_percent: int) -> Dict[str,
     airplay_players = list(grouped.get("airplay_players") or [])
     if airplay_players:
         try:
-            from airplay_bridge import set_airplay_target_volumes
-
-            result = set_airplay_target_volumes(
+            result = _airplay().set_airplay_target_volumes(
                 {f"airplay:{player}": volume_percent for player in airplay_players}
             )
             sent_count += _as_int(result.get("sent_count"), 0, 0, len(airplay_players))
@@ -3574,14 +3580,14 @@ def _set_target_volume(player: Dict[str, Any], volume_percent: int) -> Dict[str,
             warnings.append(f"AirPlay Bridge: {exc}")
     bridged_sonos_speakers = set()
     try:
-        from airplay_bridge import set_airplay_target_volumes
         from announcement_targets import resolve_sonos_airplay_target
 
+        airplay = _airplay()
         for speaker in grouped.get("sonos_speakers") or []:
             bridge_target = _text(resolve_sonos_airplay_target(f"sonos:{speaker}"))
             if not bridge_target:
                 continue
-            result = set_airplay_target_volumes({bridge_target: volume_percent})
+            result = airplay.set_airplay_target_volumes({bridge_target: volume_percent})
             if _as_int(result.get("sent_count"), 0, 0, 1) > 0:
                 sent_count += 1
                 bridged_sonos_speakers.add(_text(speaker))

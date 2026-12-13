@@ -24,7 +24,12 @@ from urllib.parse import quote
 from announcement_targets import build_announcement_target_options
 import requests
 
-import face_identity as _shared_face_identity
+try:
+    import tater.identity.faces as _shared_face_identity
+except ModuleNotFoundError as exc:
+    if exc.name not in {"tater", "tater.identity", "tater.identity.faces"}:
+        raise
+    import face_identity as _shared_face_identity
 from helpers import describe_image_with_local_llm, redis_client, resolve_hydra_base_servers
 from integration_registry import get_integration_device_registry, run_integration_device_action
 from notify import dispatch_notification, notifier_destination_catalog
@@ -45,7 +50,7 @@ except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
     _tater_agent_lab_path = None
 
 
-__version__ = "1.6.6"
+__version__ = "1.6.7"
 MIN_TATER_VERSION = "164"
 CORE_DESCRIPTION = (
     "Build simple event-to-action automations from Tater's shared integration categories, "

@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Any, Dict, List
 
 
-__version__ = "1.2.8"
+__version__ = "1.2.9"
 MIN_TATER_VERSION = "99.5"
 CORE_DESCRIPTION = (
     "Control Reachy Tater Satellite and Reachy Tater Embedded behavior directly "
@@ -768,6 +768,16 @@ def _decode_face_upload(value: Any) -> tuple[bytes, str, str]:
     return image_bytes, filename, content_type or "image/jpeg"
 
 
+def _face_identity():
+    try:
+        import tater.identity.faces as faces
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"tater", "tater.identity", "tater.identity.faces"}:
+            raise
+        import face_identity as faces
+    return faces
+
+
 def _enroll_face_image(
     selector: str,
     values: Dict[str, Any],
@@ -784,7 +794,7 @@ def _enroll_face_image(
     image_bytes, filename, content_type = _decode_face_upload(values.get("face_image"))
 
     try:
-        import face_identity
+        face_identity = _face_identity()
     except Exception as exc:
         raise ValueError("Tater Face ID is unavailable.") from exc
 
@@ -1247,7 +1257,7 @@ def _recognize_face_worker(selector: str, device_name: str) -> None:
         image = _capture_face_image(selector)
         if not image:
             raise RuntimeError("Reachy did not return a camera frame")
-        import face_identity
+        face_identity = _face_identity()
 
         event_id = f"reachy_core_{uuid.uuid4().hex}"
         source = {

@@ -1699,9 +1699,9 @@
     {
       "id": "weather_forecast",
       "name": "Weather Forecast",
-      "version": "1.2.3",
+      "version": "1.2.4",
       "min_tater_version": "59",
-      "description": "Get WeatherAPI.com conditions and forecasts for the configured home location or any named geographic place.",
+      "description": "Get local Weather Underground station readings and WeatherAPI.com conditions and forecasts for home or any named geographic place.",
       "portals": [
         "discord",
         "webui",
@@ -1720,7 +1720,7 @@
       "settings_category": null,
       "tags": [],
       "entry": "verba/weather_forecast.py",
-      "sha256": "5d3b3b7e646b1da5406f91038c4adbbb781a11ac99a820765c58d7b6c2d3e6c8"
+      "sha256": "3b703bac668b6cdd25b7b1b872d8ffde0270cf56a110999ebba8a71013a75c7c"
     },
     {
       "id": "webdav_browser",

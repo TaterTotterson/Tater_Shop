@@ -19,7 +19,7 @@
       "id": "automation",
       "name": "Automation Core",
       "module_key": "automation_core",
-      "version": "1.6.6",
+      "version": "1.6.7",
       "min_tater_version": "164",
       "description": "Build simple event-to-action automations from Tater's shared integration categories, device actions, notifications, announcement targets, camera image or video descriptions, and optional Face ID-aware greetings using Tater's shared People profiles.",
       "settings_category": "Automation Core Settings",
@@ -35,13 +35,13 @@
         "rules"
       ],
       "entry": "cores/automation_core.py",
-      "sha256": "90b74908b8c93e144c1f85801fbbba8b1d74cf68854203f98a45efbf19338668"
+      "sha256": "e1868dca4c813cbe9359de5f9b5780fef6db333aa2f7d0e8c546be6bd9e17f47"
     },
     {
       "id": "awareness",
       "name": "Awareness Core",
       "module_key": "awareness_core",
-      "version": "4.12.10",
+      "version": "4.12.11",
       "min_tater_version": "164",
       "description": "Choose which cameras and sensors Tater should observe, describe camera events from images or short video clips, optionally pair sensors with cameras, retain their bounded event history, snapshots, and playable clips, answer questions about past activity, and optionally deliver the completed event with media and Face ID context. Face profiles are managed in Settings › People › Faces. Use Automation Core for custom notification text, announcements, and device actions.",
       "settings_category": "Awareness Core Settings",
@@ -57,13 +57,13 @@
         "notifications"
       ],
       "entry": "cores/awareness_core.py",
-      "sha256": "b998c246f44e37d16d0483674787d040cce921b60921b1f351c920f2dce66e6d"
+      "sha256": "b73305f4c0b9435e5167b75a48486aed993f6d01dc81d88ec85095dca3dd7cf8"
     },
     {
       "id": "environment",
       "name": "Environment Core",
       "module_key": "environment_core",
-      "version": "1.6.9",
+      "version": "1.6.10",
       "min_tater_version": "59",
       "description": "AI-interpreted weather orchestration across local sensors, configured providers, forecasts, and named-place lookups.",
       "settings_category": "Environment Core Settings",
@@ -76,7 +76,7 @@
         "telemetry"
       ],
       "entry": "cores/environment_core.py",
-      "sha256": "e83578ebe715ed9ca2461b470859b67a1f9ee78ff3cb59a008066921a8896291"
+      "sha256": "aed4c278c77fb3774ae4c3b8d0b6f3754ce5e77217376e17d85a1e34c6ef24bf"
     },
     {
       "id": "guardian",
@@ -102,7 +102,7 @@
       "id": "memory",
       "name": "Memory Core",
       "module_key": "memory_core",
-      "version": "1.1.5",
+      "version": "1.1.7",
       "min_tater_version": "59",
       "description": "Continuous semantic and episodic memory with profile cards, temporal corrections, on-demand recall, and bounded background extraction.",
       "settings_category": "Memory Core Settings",
@@ -110,7 +110,7 @@
       "autostart_key": "memory_core_running",
       "tags": [],
       "entry": "cores/memory_core.py",
-      "sha256": "29c2da0aecbce6dc7042f808e060d26bbbc60facd7d5561292622521dc71afd3"
+      "sha256": "d08b578b933584a1dcb156fc8cdbbbddd2e7cc70f38fbc88da7c0594919319a6"
     },
     {
       "id": "meshtastic",
@@ -135,7 +135,7 @@
       "id": "music",
       "name": "Music Core",
       "module_key": "music_core",
-      "version": "3.6.6",
+      "version": "3.6.7",
       "min_tater_version": "99.5",
       "description": "Connect Tater Tube Server to Tater; browse music, build AI-named recommendations from listening history, and keep voice-controlled queues playing with a smart continuous-radio refill across clock-synchronized satellites, native Sonos groups, stereo pairs, and media players.",
       "settings_category": "Music Core Settings",
@@ -153,13 +153,13 @@
         "album-art"
       ],
       "entry": "cores/music_core.py",
-      "sha256": "8549f47ee0c23bbe516cceba555ba17415d59bc9103fba69fc5b0748307c8f29"
+      "sha256": "aaf4fd3c8a3af3818943d92ec8960160b70d81d95ef3ebad35dd5b8481b7ac11"
     },
     {
       "id": "personal",
       "name": "Personal Core",
       "module_key": "personal_core",
-      "version": "1.0.60",
+      "version": "1.0.62",
       "min_tater_version": "59",
       "description": "Personal Core integration core for Tater.",
       "settings_category": "Personal Core Settings",
@@ -167,13 +167,13 @@
       "autostart_key": "personal_core_running",
       "tags": [],
       "entry": "cores/personal_core.py",
-      "sha256": "3aeda56a59e1cd39606a3ef9928c26fa51812721306ef66466d30c2b03eac81b"
+      "sha256": "7461f3f40c34160d73008cb21ff92856773a4585f4c02cdbfa9a492d974fc12f"
     },
     {
       "id": "reachy",
       "name": "Reachy Core",
       "module_key": "reachy_core",
-      "version": "1.2.8",
+      "version": "1.2.9",
       "min_tater_version": "99.5",
       "description": "Control Reachy Tater Satellite and Reachy Tater Embedded behavior directly from Tater, including tracking, motion, music reactions, vision, head leveling, Idle Life, and Face ID greetings backed by Tater People.",
       "settings_category": "Reachy Core Settings",
@@ -190,7 +190,7 @@
         "people"
       ],
       "entry": "cores/reachy_core.py",
-      "sha256": "273a3b63ae10d5567690f610a4309bd5dd61f68e46e4fa9f9a959e51f1f4761e"
+      "sha256": "9803a48b300d992858b2708bdcd70e0443a9d70692657d5bb02df3c7ecb1ac57"
     },
     {
       "id": "rss",

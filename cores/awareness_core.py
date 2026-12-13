@@ -31,7 +31,12 @@ try:
 except Exception:  # pragma: no cover - directed broadcast discovery still has global broadcast.
     _psutil = None
 
-import face_identity as _shared_face_identity
+try:
+    import tater.identity.faces as _shared_face_identity
+except ModuleNotFoundError as exc:
+    if exc.name not in {"tater", "tater.identity", "tater.identity.faces"}:
+        raise
+    import face_identity as _shared_face_identity
 from helpers import extract_json, get_llm_client_from_env, llm_structured_chat, redis_client
 try:
     from helpers import redis_blob_client as _shared_redis_blob_client
@@ -61,7 +66,12 @@ except Exception:  # pragma: no cover - compatibility with Tater versions before
     dispatch_notification = None
     notifier_destination_catalog = None
 try:
-    import face_id_runtime as _face_id_runtime
+    try:
+        import tater.identity.runtime as _face_id_runtime
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"tater", "tater.identity", "tater.identity.runtime"}:
+            raise
+        import face_id_runtime as _face_id_runtime
 except Exception:  # pragma: no cover - compatibility with Tater versions before Face ID.
     _face_id_runtime = None
 try:
@@ -77,7 +87,7 @@ try:
 except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
     _spud_link_should_use_hub = None
 
-__version__ = "4.12.10"
+__version__ = "4.12.11"
 MIN_TATER_VERSION = "164"
 CORE_DESCRIPTION = (
     "Choose which cameras and sensors Tater should observe, describe camera events from images or short video clips, "

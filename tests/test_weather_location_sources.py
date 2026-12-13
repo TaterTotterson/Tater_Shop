@@ -9,6 +9,7 @@ import types
 import unittest
 from pathlib import Path
 from urllib.parse import unquote
+from unittest.mock import Mock, patch
 
 
 SHOP_ROOT = Path(__file__).resolve().parents[1]
@@ -304,6 +305,89 @@ class WeatherForecastLocationTests(unittest.TestCase):
         self.assertIn("air quality", guidance)
         self.assertNotIn("environment core", guidance)
         self.assertNotIn("temperature status", guidance)
+
+
+class WeatherUndergroundSourceTests(unittest.TestCase):
+    def test_weather_verba_reads_a_local_station_without_weatherapi(self) -> None:
+        module = load_weather_forecast()
+        station = types.SimpleNamespace(
+            integration_status=lambda: {"configured": True},
+            fetch_current_observation=Mock(return_value={
+                "station_id": "KTEST01",
+                "attribution": "Data provided by Weather Underground.",
+                "readings": {"temperature": {"label": "Temperature", "value": 20.3, "unit": "°C"}},
+            }),
+        )
+        module.integration_store_module.integration_module = lambda provider: station if provider == "wunderground" else None
+
+        answer = asyncio.run(module.verba._get_weather_text(
+            {"request": "How warm is it outside?", "units": "metric"},
+            FakeLLM(_weather_intent()),
+        ))
+
+        station.fetch_current_observation.assert_called_once_with(units="metric")
+        self.assertIn("20.3 °C", answer)
+        self.assertIn("Data provided by Weather Underground.", answer)
+
+    def test_forecasts_and_named_places_skip_the_station(self) -> None:
+        module = load_weather_forecast()
+        station = types.SimpleNamespace(
+            integration_status=lambda: {"configured": True},
+            fetch_current_observation=Mock(),
+        )
+        module.integration_store_module.integration_module = lambda provider: station if provider == "wunderground" else None
+        for intent in (
+            _weather_intent(request_type="forecast", day="tomorrow"),
+            _weather_intent(location_scope="named_place", location="Chicago"),
+        ):
+            response = asyncio.run(module.verba._get_weather_text({"request": "Weather?"}, FakeLLM(intent)))
+            self.assertIn("WeatherAPI.com is not configured", response)
+        station.fetch_current_observation.assert_not_called()
+
+    def test_environment_core_polls_a_selected_station_without_weatherapi(self) -> None:
+        core = load_environment_core()
+        epoch = int(time.time()) - 60
+        device = {
+            "integration_id": "wunderground",
+            "id": "KTEST01",
+            "type": "sensor",
+            "name": "Weather Underground KTEST01",
+            "area": "Outside",
+            "capabilities": ["temperature", "humidity", "pressure", "wind_speed", "precipitation_rate"],
+            "details": {
+                "temperature": 20,
+                "temperature_unit": "°C",
+                "humidity": 52,
+                "pressure": 1011,
+                "pressure_unit": "hPa",
+                "wind_speed": 0,
+                "wind_speed_unit": "km/h",
+                "precipitation_rate": 0,
+                "precipitation_rate_unit": "mm/h",
+                "observed_at": epoch,
+            },
+        }
+        with patch.object(core, "_registry_devices_for_provider", return_value=[device]):
+            selection, = core._discover_generic_integration_candidates()
+            core.integration_store_module.get_integration_enabled = lambda provider: provider == "wunderground"
+            with (
+                patch.object(core, "_load_selected_sensors", return_value=[selection]),
+                patch.object(core, "_weather_api_configured", return_value=(False, "")),
+                patch.object(core, "_store_snapshot") as store,
+                patch.object(core, "time", wraps=core.time) as clock,
+            ):
+                stop = types.SimpleNamespace(is_set=Mock(side_effect=[False, True]))
+                clock.sleep = Mock()
+                core.run(stop)
+
+        store.assert_called_once()
+        snapshot = store.call_args.args[0]
+        self.assertEqual(snapshot["sample_time"], epoch)
+        rows = {row["category"]: row for row in snapshot["readings"]}
+        self.assertEqual((rows["wind"]["value"], rows["wind"]["unit"]), (0, "km/h"))
+        self.assertEqual((rows["rain"]["value"], rows["rain"]["unit"]), (0, "mm/h"))
+        self.assertEqual(rows["pressure"]["unit"], "hPa")
+        self.assertEqual(rows["temperature"]["provider_label"], "Weather Underground")
 
 
 class EnvironmentKernelCurrentSourceTests(unittest.TestCase):

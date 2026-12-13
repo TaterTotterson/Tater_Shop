@@ -264,6 +264,7 @@ def load_awareness_core():
         module = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(module)
+        module._shared_face_identity = face_identity_stub
     finally:
         for name, old_module in previous.items():
             if old_module is None:
