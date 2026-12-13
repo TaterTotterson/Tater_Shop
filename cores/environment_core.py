@@ -16,10 +16,10 @@ from urllib.parse import quote
 from helpers import extract_json, llm_structured_chat, redis_client
 from tateros import integration_store as integration_store_module
 
-__version__ = "1.6.7"
+__version__ = "1.6.8"
 MIN_TATER_VERSION = "59"
 CORE_DESCRIPTION = "AI-interpreted weather orchestration across local sensors, configured providers, forecasts, and named-place lookups."
-TAGS = ["environment", "weather", "ecowitt", "telemetry"]
+TAGS = ["environment", "weather", "sensors", "telemetry"]
 
 logger = logging.getLogger("environment_core")
 logger.setLevel(logging.INFO)
@@ -85,6 +85,9 @@ HISTORY_KEY = "environment:history"
 HEARTBEAT_KEY = "environment:heartbeat"
 SELECTED_SENSORS_KEY = "environment:selected_sensors"
 CANDIDATE_SENSORS_KEY = "environment:candidate_sensors"
+ECOWITT_SOURCE_KEY = "ecowitt:station_uploads"
+ECOWITT_SOURCE_SETTING = "ENVIRONMENT_INCLUDE_ECOWITT"
+AUTOMATIC_SOURCE = "automatic"
 
 DEFAULT_HISTORY_LIMIT = 288
 DEFAULT_STALE_AFTER_MINUTES = 30
@@ -321,9 +324,10 @@ def _load_settings(client: Any = None) -> Dict[str, Any]:
             minimum=30,
             maximum=86400,
         ),
-        "current_live_source": _text(raw.get("ENVIRONMENT_CURRENT_CONDITION_LIVE_SOURCE")) or "provider:ecowitt",
+        "current_live_source": _text(raw.get("ENVIRONMENT_CURRENT_CONDITION_LIVE_SOURCE")) or AUTOMATIC_SOURCE,
         "current_condition_source": _text(raw.get("ENVIRONMENT_CURRENT_CONDITION_CONDITION_SOURCE")) or "provider:weather_api",
         "forecast_provider": _clean_key(raw.get("ENVIRONMENT_FORECAST_PROVIDER")) or "weather_api",
+        "include_ecowitt": _as_bool(raw.get(ECOWITT_SOURCE_SETTING), True),
         "history_limit": _as_int(raw.get("ENVIRONMENT_HISTORY_LIMIT"), DEFAULT_HISTORY_LIMIT, minimum=1, maximum=10000),
         "stale_after_minutes": _as_int(
             raw.get("ENVIRONMENT_STALE_AFTER_MINUTES"),
@@ -369,6 +373,7 @@ def _display_settings_field_rows(
 ) -> List[Dict[str, Any]]:
     provider_snapshots = provider_snapshots if isinstance(provider_snapshots, dict) else {}
     selected_sensors = selected_sensors if isinstance(selected_sensors, list) else []
+    live_options = _environment_display_source_options(provider_snapshots, selected_sensors, include_condition_only=False)
     return [
         {
             "key": "ENVIRONMENT_TEMPERATURE_UNIT",
@@ -385,8 +390,8 @@ def _display_settings_field_rows(
             "key": "ENVIRONMENT_CURRENT_CONDITION_LIVE_SOURCE",
             "label": "Current Card Readings Source",
             "type": "select",
-            "value": _text(settings.get("current_live_source")) or "provider:ecowitt",
-            "options": _environment_display_source_options(provider_snapshots, selected_sensors, include_condition_only=False),
+            "value": _display_source_value(settings.get("current_live_source"), live_options),
+            "options": live_options,
             "description": "Choose any provider or selected sensor source for the card's measured values: temperature, humidity, wind, and feels-like.",
         },
         {
@@ -838,6 +843,34 @@ def _load_candidate_cache(client: Any = None) -> Dict[str, Any]:
         "updated_at": _as_float(raw.get("updated_at")) or 0,
         "items": [dict(item) for item in items if isinstance(item, dict)],
     }
+
+
+def _available_sensor_candidates(cached: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    # A connected station can be selected before the background device cache has refreshed.
+    candidates = [row for row in cached if _clean_key(row.get("provider")) not in {"ecowitt", "wunderground"}]
+    ecowitt = integration_store_module.integration_module("ecowitt", auto_restore=False)
+    if ecowitt is not None:
+        candidates.append({
+            "key": ECOWITT_SOURCE_KEY, "provider": "ecowitt", "sensor_id": "station_uploads",
+            "label": "Station uploads", "category": "weather", "measurement": "station",
+        })
+    module = integration_store_module.integration_module("wunderground", auto_restore=False)
+    read_settings = getattr(module, "read_integration_settings", None)
+    if callable(read_settings):
+        try:
+            config = read_settings()
+        except Exception:
+            logger.debug("[Environment] Weather Underground settings unavailable", exc_info=True)
+        else:
+            station = _text(config.get("station_id"))
+            if config.get("api_key") and station:
+                candidate = _candidate_row(
+                    provider="wunderground", sensor_id=f"sensor:{station}", label=station, category="temperature",
+                    measurement="sensor", area="Outside",
+                    capabilities=["Temperature", "Humidity", "Pressure", "Wind", "Rain"],
+                )
+                candidates.append(candidate)
+    return candidates
 
 
 def _save_candidate_cache(items: List[Dict[str, Any]], client: Any = None) -> Dict[str, Any]:
@@ -1921,6 +1954,7 @@ def _discover_environment_sensor_candidates(client: Any = None) -> Dict[str, Any
         if key:
             deduped[key] = row
     payload = _save_candidate_cache(list(deduped.values()), client)
+    payload["items"] = _available_sensor_candidates(payload["items"])
     payload["errors"] = errors
     payload["message"] = f"Discovered {len(payload.get('items') or [])} environment sensor candidate{'s' if len(payload.get('items') or []) != 1 else ''}."
     return payload
@@ -2525,7 +2559,21 @@ def _poll_generic_integration(provider: str, client: Any = None) -> Dict[str, An
             "source_count": 0,
             "message": f"No {_provider_label(provider_key)} sensors are selected.",
         }
-    devices = _registry_devices_for_provider(provider_key, client)
+    # The station integration already caches its observations. Poll it directly so the
+    # Environment refresh does not depend on the general device registry refresh schedule.
+    station_module = _integration_module(provider_key) if provider_key == "wunderground" else None
+    read_station = getattr(station_module, "integration_devices", None)
+    if callable(read_station):
+        try:
+            result = read_station()
+        except Exception:
+            logger.exception("[Environment] Weather Underground station poll failed")
+            return {"ok": False, "provider": provider_key, "message": "Could not read the Weather Underground station."}
+        devices = result.get("devices") or []
+        if not devices:
+            return {"ok": False, "provider": provider_key, "message": result.get("message") or "No station readings."}
+    else:
+        devices = _registry_devices_for_provider(provider_key, client)
     readings = [
         _apply_selection_to_reading(row, selection)
         for device in devices
@@ -2650,18 +2698,27 @@ def _snapshot_provider_summary(snapshot: Dict[str, Any]) -> Dict[str, Any]:
 def _load_provider_snapshots(client: Any = None) -> Dict[str, Dict[str, Any]]:
     snapshots: Dict[str, Dict[str, Any]] = {}
     settings = _load_settings(client)
+    ecowitt_active = settings["include_ecowitt"] and integration_store_module.get_integration_enabled("ecowitt")
     for provider, key in LATEST_PROVIDER_KEYS.items():
+        if provider == "ecowitt" and not ecowitt_active:
+            continue
         snapshot = _load_json_key(key, client)
         if snapshot:
             snapshots[provider] = _normalize_temperature_snapshot(snapshot, settings=settings)
     for provider in _dynamic_environment_providers(client):
+        if provider == "wunderground" and not (
+            integration_store_module.get_integration_enabled(provider) and _selected_by_provider(provider, client)
+        ):
+            continue
         snapshot = _load_json_key(_provider_latest_key(provider), client)
         if snapshot:
             snapshots[provider] = _normalize_temperature_snapshot(snapshot, settings=settings)
     latest = _load_json_key(LATEST_KEY, client)
     if latest:
         provider = _clean_key(latest.get("provider") or "ecowitt")
-        snapshots.setdefault(provider, _normalize_temperature_snapshot(latest, settings=settings))
+        # Keep the legacy aggregate fallback from resurfacing a removed station.
+        if provider not in {"ecowitt", "wunderground"} or (provider == "ecowitt" and ecowitt_active):
+            snapshots.setdefault(provider, _normalize_temperature_snapshot(latest, settings=settings))
     return snapshots
 
 
@@ -2871,7 +2928,6 @@ def _provider_status_rows(
     provider_snapshots: Dict[str, Dict[str, Any]],
     client: Any = None,
 ) -> List[Dict[str, str]]:
-    ecowitt_configured, ecowitt_message = _generic_integration_configured("ecowitt", client)
     unifi_configured, unifi_message = _unifi_protect_configured(client)
     ecobee_configured, ecobee_message = _ecobee_homekit_configured()
     hue_configured, hue_message = _hue_configured(client)
@@ -2887,12 +2943,6 @@ def _provider_status_rows(
             continue
         selected_counts[provider] = selected_counts.get(provider, 0) + 1
     specs = [
-        {
-            "provider": "ecowitt",
-            "configured": ecowitt_configured,
-            "setup": ecowitt_message,
-            "selected": "Station uploads",
-        },
         {
             "provider": "unifi_protect",
             "configured": unifi_configured,
@@ -2920,6 +2970,9 @@ def _provider_status_rows(
             "selected": "Forecast Provider" if weather_selected else "Not selected",
         },
     ]
+    if _settings.get("include_ecowitt") and integration_store_module.get_integration_enabled("ecowitt"):
+        configured, message = _generic_integration_configured("ecowitt", client)
+        specs.append({"provider": "ecowitt", "configured": configured, "setup": message, "selected": "Station uploads"})
     static_providers = {_clean_key(spec.get("provider")) for spec in specs}
     dynamic_providers = sorted(
         {
@@ -3139,11 +3192,11 @@ def _environment_display_source_options(
     include_condition_only: bool,
 ) -> List[Dict[str, Any]]:
     provider_options: List[Dict[str, str]] = []
-    provider_order = ["ecowitt", "weather_api", "unifi_protect", "ecobee_homekit", "hue", "homeassistant"]
+    provider_order = ["weather_api", "unifi_protect", "ecobee_homekit", "hue", "homeassistant"]
     dynamic_providers = sorted(
         {
             _clean_key(provider)
-            for provider in set(provider_snapshots) | {_clean_key(row.get("provider")) for row in selected_sensors or [] if isinstance(row, dict)}
+            for provider in set(provider_snapshots) | {_clean_key(row.get("provider")) for row in selected_sensors or [] if isinstance(row, dict) and _as_bool(row.get("enabled"), True)}
             if _clean_key(provider) and _clean_key(provider) not in provider_order
         }
     )
@@ -3178,7 +3231,14 @@ def _environment_display_source_options(
     groups: List[Dict[str, Any]] = [{"label": "Integrations", "options": provider_options}]
     if sensor_options:
         groups.append({"label": "Selected Sensors", "options": sensor_options})
+    if not include_condition_only:
+        groups.insert(0, {"label": "Source selection", "options": [{"value": AUTOMATIC_SOURCE, "label": "Automatic"}]})
     return groups
+
+
+def _display_source_value(source: Any, groups: List[Dict[str, Any]]) -> str:
+    value = _text(source)
+    return value if any(value == option["value"] for group in groups for option in group["options"]) else AUTOMATIC_SOURCE
 
 
 def _forecast_provider_options(provider_snapshots: Dict[str, Dict[str, Any]]) -> List[Dict[str, str]]:
@@ -3193,7 +3253,7 @@ def _selected_sensor_display_snapshot(
     selected_sensors: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     selection = next((row for row in selected_sensors or [] if _text(row.get("key")) == selection_key), None)
-    if not isinstance(selection, dict):
+    if not isinstance(selection, dict) or not _as_bool(selection.get("enabled"), True):
         return {}
     provider = _clean_key(selection.get("provider"))
     sensor_clean = _clean_key(selection.get("sensor_id"))
@@ -3232,6 +3292,19 @@ def _display_snapshot_for_source(
     selected_sensors: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     source_text = _text(source)
+    if source_text == AUTOMATIC_SOURCE:
+        candidates = [
+            snapshot for provider, snapshot in provider_snapshots.items()
+            if provider != "weather_api" and any(
+                row.get("category") == "temperature" and _hydra_row_is_outdoor(row)
+                for row in snapshot.get("readings") or [] if isinstance(row, dict)
+            )
+        ]
+        return max(
+            candidates,
+            key=lambda snapshot: _as_float(snapshot.get("sample_time") or snapshot.get("received_at")) or 0,
+            default={},
+        ) or provider_snapshots.get("weather_api") or {}
     if source_text.startswith("sensor:"):
         return _selected_sensor_display_snapshot(source_text.split(":", 1)[1], combined_snapshot, selected_sensors)
     if source_text.startswith("provider:"):
@@ -3975,7 +4048,10 @@ def _environment_manager_ui(
     provider_status_rows = _provider_status_rows(settings, provider_snapshots, client)
     selected_sensors = _load_selected_sensors(client)
     candidate_cache = _load_candidate_cache(client)
-    candidate_items = candidate_cache.get("items") if isinstance(candidate_cache.get("items"), list) else []
+    candidate_items = _available_sensor_candidates(candidate_cache.get("items") or [])
+    ecowitt_added = settings["include_ecowitt"] and any(row.get("key") == ECOWITT_SOURCE_KEY for row in candidate_items)
+    if ecowitt_added:
+        candidate_items = [row for row in candidate_items if row.get("key") != ECOWITT_SOURCE_KEY]
     candidate_options = _candidate_options(candidate_items, selected_sensors)
     candidate_updated_at = candidate_cache.get("updated_at")
     provider_summaries = snapshot.get("providers") if isinstance(snapshot.get("providers"), list) else []
@@ -4048,7 +4124,9 @@ def _environment_manager_ui(
         selected_sensors,
     )
     live_station_snapshot = _display_snapshot_for_source(
-        settings.get("current_live_source"),
+        _display_source_value(settings.get("current_live_source"), _environment_display_source_options(
+            provider_snapshots, selected_sensors, include_condition_only=False,
+        )),
         snapshot,
         provider_snapshots,
         selected_sensors,
@@ -4084,7 +4162,7 @@ def _environment_manager_ui(
         {"label": "Feels Like", "value": _reading_display(snapshot, "weather_api_feelslike", _reading_display(snapshot, "feelslikef"))},
         {"label": "Indoor", "value": _reading_display(snapshot, "tempinf")},
         {"label": "Humidity", "value": _reading_display(snapshot, "humidity", _category_display(snapshot, "humidity"))},
-        {"label": "Wind", "value": _reading_display(snapshot, "windspeedmph")},
+        {"label": "Wind", "value": _reading_display(snapshot, "windspeedmph", _category_display(snapshot, "wind"))},
         {"label": "Rain Today", "value": _rain_today_display(snapshot)},
         {"label": "Forecast", "value": _reading_display(forecast_snapshot, "weather_api_condition")},
         {"label": "Batteries", "value": battery_summary},
@@ -4209,7 +4287,7 @@ def _environment_manager_ui(
                 sensor_title="Movement",
                 sensor_rows=movement_rows,
                 summary_rows=[
-                    {"label": "Wind", "value": _reading_display(snapshot, "windspeedmph")},
+                    {"label": "Wind", "value": _reading_display(snapshot, "windspeedmph", _category_display(snapshot, "wind"))},
                     {"label": "Gust", "value": _reading_display(snapshot, "windgustmph")},
                     {"label": "Rain Today", "value": _rain_today_display(snapshot)},
                     {"label": "Lightning", "value": _reading_display(snapshot, "lightning_num", _reading_display(snapshot, "lightning"))},
@@ -4543,6 +4621,13 @@ def _environment_manager_ui(
     overview_insert_index = 2 if current_condition_card else 1
     item_forms[overview_insert_index:overview_insert_index] = overview_cards
 
+    if ecowitt_added:
+        item_forms.append({
+            "id": f"source:{ECOWITT_SOURCE_KEY}", "group": "source", "title": "Ecowitt station uploads",
+            "subtitle": "Ecowitt", "detail": "Station settings are managed in Integrations.",
+            "remove_action": "environment_remove_sensor_source", "remove_label": "Remove Source",
+            "remove_confirm": "Remove Ecowitt readings from Environment? The integration and its history will be kept.",
+        })
     for selection in selected_sensors:
         key = _text(selection.get("key"))
         provider = _clean_key(selection.get("provider"))
@@ -4579,8 +4664,9 @@ def _environment_manager_ui(
             }
         )
 
-    item_forms.extend(
-        [
+    # Existing Ecowitt charts remain available for an active local station.
+    if ecowitt_added:
+        item_forms.extend([
             _trend_card(
                 card_id="trend:temperature",
                 title="Temperature Graphs",
@@ -4620,8 +4706,17 @@ def _environment_manager_ui(
                     _trend_image_field(history, "lightning", "Lightning Distance", "Recent distance to lightning activity.", color_token="lightning"),
                 ],
             ),
-        ]
-    )
+        ])
+    station = provider_snapshots.get("wunderground") or {}
+    if station.get("readings"):
+        item_forms.append(_trend_card(
+            card_id="trend:wunderground", title="Weather Underground", detail="Data provided by Weather Underground.",
+            fields=[
+                _trend_image_field(history, row["key"], CATEGORY_LABELS[row["category"]],
+                                   "Recent station readings.", color_token=row["category"], provider="wunderground")
+                for row in station["readings"] if row.get("key") and row.get("category") in {"temperature", "humidity", "pressure", "wind", "rain"}
+            ],
+        ))
 
     return {
         "kind": "settings_manager",
@@ -4647,7 +4742,7 @@ def _environment_manager_ui(
                     "label": "Sensor",
                     "type": "select",
                     "options": candidate_options or [{"value": "", "label": "Run Discover Sensors first"}],
-                    "description": "Choose one discovered integration sensor to add to Environment Core.",
+                    "description": "Choose a linked weather station or sensor. For other devices, use Sources → Sensor Discovery after setting up the integration.",
                 },
                 {"key": "area", "label": "Area", "type": "text", "placeholder": "Office, Living Room, Outside, Back Porch"},
                 {"key": "label", "label": "Display Name", "type": "text", "placeholder": "Optional name override"},
@@ -4679,7 +4774,7 @@ def get_htmlui_tab_data(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
             {"label": "Last Sample", "value": _age_label(received_at)},
             {"label": "Outdoor Temp", "value": _reading_display(snapshot, "tempf", _category_display(snapshot, "temperature"))},
             {"label": "Humidity", "value": _reading_display(snapshot, "humidity", _category_display(snapshot, "humidity"))},
-            {"label": "Wind", "value": _reading_display(snapshot, "windspeedmph")},
+            {"label": "Wind", "value": _reading_display(snapshot, "windspeedmph", _category_display(snapshot, "wind"))},
             {"label": "Forecast", "value": _reading_display(weather_snapshot, "weather_api_condition")},
             {"label": "Rain Today", "value": _rain_today_display(snapshot)},
             {"label": "Status", "value": "Stale" if stale else "Live" if snapshot else "Waiting"},
@@ -4746,8 +4841,8 @@ def _candidate_by_key(sensor_key: Any, client: Any = None) -> Dict[str, Any]:
     if not wanted:
         return {}
     cache = _load_candidate_cache(client)
-    for row in cache.get("items") or []:
-        if isinstance(row, dict) and _text(row.get("key")) == wanted:
+    for row in _available_sensor_candidates(cache.get("items") or []):
+        if _text(row.get("key")) == wanted:
             return dict(row)
     return {}
 
@@ -4765,7 +4860,10 @@ def _add_sensor_source(payload: Dict[str, Any], client: Any = None) -> Dict[str,
     sensor_key = _text(values.get("sensor_key"))
     candidate = _candidate_by_key(sensor_key, client)
     if not candidate:
-        raise ValueError("Run Discover Sensors first, then choose a discovered sensor.")
+        raise ValueError("Choose a linked weather station or run Sensor Discovery under Sources first.")
+    if sensor_key == ECOWITT_SOURCE_KEY:
+        (client or redis_client).hset(SETTINGS_KEY, ECOWITT_SOURCE_SETTING, "true")
+        return {"ok": True, "message": "Added Ecowitt station uploads to Environment Core."}
     selected = _load_selected_sensors(client)
     if any(_text(row.get("key")) == sensor_key for row in selected):
         raise ValueError("That sensor is already selected.")
@@ -4810,6 +4908,9 @@ def _remove_sensor_source(payload: Dict[str, Any], client: Any = None) -> Dict[s
     sensor_key = _item_sensor_key(payload)
     if not sensor_key:
         raise ValueError("Sensor source key is required.")
+    if sensor_key == ECOWITT_SOURCE_KEY:
+        (client or redis_client).hset(SETTINGS_KEY, ECOWITT_SOURCE_SETTING, "false")
+        return {"ok": True, "message": "Removed Ecowitt station uploads from Environment Core."}
     selected = _load_selected_sensors(client)
     next_rows = [row for row in selected if _text(row.get("key")) != sensor_key]
     if len(next_rows) == len(selected):
@@ -5469,7 +5570,7 @@ def _hydra_configured_current_snapshot(payload: Dict[str, Any]) -> Dict[str, Any
     settings = payload.get("settings") if isinstance(payload.get("settings"), dict) else {}
     provider_snapshots = payload.get("provider_snapshots") if isinstance(payload.get("provider_snapshots"), dict) else {}
     selected_sensors = payload.get("selected_sensors") if isinstance(payload.get("selected_sensors"), list) else []
-    live_source = _text(settings.get("current_live_source")) or "provider:ecowitt"
+    live_source = _text(settings.get("current_live_source")) or AUTOMATIC_SOURCE
     condition_source = _text(settings.get("current_condition_source")) or "provider:weather_api"
     requested_live_snapshot = _display_snapshot_for_source(
         live_source,

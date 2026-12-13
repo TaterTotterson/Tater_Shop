@@ -63,7 +63,7 @@
       "id": "environment",
       "name": "Environment Core",
       "module_key": "environment_core",
-      "version": "1.6.7",
+      "version": "1.6.8",
       "min_tater_version": "59",
       "description": "AI-interpreted weather orchestration across local sensors, configured providers, forecasts, and named-place lookups.",
       "settings_category": "Environment Core Settings",
@@ -72,11 +72,11 @@
       "tags": [
         "environment",
         "weather",
-        "ecowitt",
+        "sensors",
         "telemetry"
       ],
       "entry": "cores/environment_core.py",
-      "sha256": "4b0790180a3c175961aea889ba7d31a40e2d4952cc6f3025975f59261eaae970"
+      "sha256": "f48a64ce64c1231258cfd4495c83fc4d1b2418ae8508295843fe202b9c71594f"
     },
     {
       "id": "guardian",
