@@ -20,7 +20,7 @@ class CoreWorkspaceMetadataTests(unittest.TestCase):
                 self.assertTrue(metadata['description'])
                 self.assertTrue(metadata['icon'])
                 self.assertTrue(metadata['screens'])
-                allowed_layouts={'tasks','rules','events','timeline','memories','people','feeds','nodes','devices','accounts','sources','picks','weather','forecast','trends','network','agenda','insights','media','behavior','music','queue'}
+                allowed_layouts={'tasks','rules','events','timeline','memories','people','feeds','nodes','devices','accounts','sources','picks','weather','forecast','trends','network','agenda','insights','media','behavior','music','queue','stack'}
                 for screen in metadata['screens'].values():
                     self.assertIn(screen['layout'],allowed_layouts)
                     self.assertTrue(screen['label'])

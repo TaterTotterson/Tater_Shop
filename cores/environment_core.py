@@ -16,7 +16,7 @@ from urllib.parse import quote
 from helpers import extract_json, llm_structured_chat, redis_client
 from tateros import integration_store as integration_store_module
 
-__version__ = "1.6.8"
+__version__ = "1.6.9"
 MIN_TATER_VERSION = "59"
 CORE_DESCRIPTION = "AI-interpreted weather orchestration across local sensors, configured providers, forecasts, and named-place lookups."
 TAGS = ["environment", "weather", "sensors", "telemetry"]
@@ -42,34 +42,25 @@ CORE_WEBUI_TAB = {
 }
 
 # Optional presentation metadata for Tater’s shared core workspace renderer.
-CORE_WORKSPACE = {'schema': 1,
- 'icon': 'weather',
- 'description': 'Weather, forecasts, sensors, and Tater Trends.',
- 'default_tab': 'overview',
- 'primary_tab': 'add_source',
- 'views': {'overview': 'overview',
-           'forecast': 'overview',
-           'trends': 'overview',
-           'sources': 'list',
-           'settings': 'stack'},
- 'screens': {'overview': {'layout': 'weather',
-                          'label': 'Current conditions',
-                          'icon': 'weather',
-                          'context_label': 'Weather context'},
-             'forecast': {'layout': 'forecast',
-                          'label': 'Forecast',
-                          'icon': 'weather',
-                          'context_label': 'Forecast context'},
-             'trends': {'layout': 'trends',
-                        'label': 'Tater Trends',
-                        'icon': 'chart',
-                        'context_label': 'Reading context'},
-             'sources': {'layout': 'sources',
-                         'label': 'Weather & sensor sources',
-                         'icon': 'weather',
-                         'unit': 'sources'}},
- 'preview_fields': ['label', 'area', 'enabled'],
- 'edit_label': 'Edit sensor'}
+CORE_WORKSPACE = {
+    "schema": 1,
+    "icon": "weather",
+    "description": "Current weather, local sensors, forecasts, and reading history.",
+    "default_tab": "overview",
+    "primary_tab": "",
+    "views": {"forecast": "stack", "trends": "list", "sources": "list", "settings": "stack"},
+    "screens": {
+        "weather_now": {"layout": "weather", "label": "Current conditions", "icon": "weather", "context_label": "Weather sources"},
+        "weather_details": {"layout": "stack", "label": "All readings", "icon": "weather"},
+        "forecast": {"layout": "stack", "label": "Forecast", "icon": "weather"},
+        "trends": {"layout": "sources", "label": "Reading history", "icon": "chart", "unit": "charts", "context_label": "Trend"},
+        "active_sources": {"layout": "sources", "label": "Environment sources", "icon": "weather", "unit": "sources", "context_label": "Source details"},
+        "source_discovery": {"layout": "stack", "label": "Discovery & status", "icon": "weather"},
+    },
+    "preview_fields": [],
+    "edit_label": "Edit source",
+    "editor": "flow",
+}
 CORE_WEBUI_TAB["workspace"] = CORE_WORKSPACE
 
 SETTINGS_KEY = "environment_core_settings"
@@ -93,6 +84,7 @@ DEFAULT_HISTORY_LIMIT = 288
 DEFAULT_STALE_AFTER_MINUTES = 30
 DEFAULT_INTEGRATION_POLL_SECONDS = 300
 DEFAULT_TEMPERATURE_UNIT = "F"
+FORECAST_PROVIDERS = ("weather_api", "wunderground")
 
 LATEST_PROVIDER_KEYS = {
     "ecowitt": LATEST_ECOWITT_KEY,
@@ -338,29 +330,16 @@ def _load_settings(client: Any = None) -> Dict[str, Any]:
     }
 
 
-def _settings_field_rows(
-    settings: Dict[str, Any],
-    *,
-    provider_snapshots: Optional[Dict[str, Dict[str, Any]]] = None,
-    selected_sensors: Optional[List[Dict[str, Any]]] = None,
-) -> List[Dict[str, Any]]:
-    return _display_settings_field_rows(
-        settings,
-        provider_snapshots=provider_snapshots,
-        selected_sensors=selected_sensors,
-    ) + _retention_settings_field_rows(settings)
-
-
 def _source_runtime_field_rows(settings: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [
         {
             "key": "ENVIRONMENT_INTEGRATION_POLL_SECONDS",
-            "label": "Poll Seconds",
+            "label": "Sensor poll interval (seconds)",
             "type": "number",
             "value": int(settings.get("integration_poll_seconds") or DEFAULT_INTEGRATION_POLL_SECONDS),
             "min": 30,
             "max": 86400,
-            "description": "How often Environment Core polls selected integration sensors and configured forecast providers.",
+            "description": "Controls Environment polling. Provider caches and rate limits still apply.",
         },
     ]
 
@@ -377,38 +356,30 @@ def _display_settings_field_rows(
     return [
         {
             "key": "ENVIRONMENT_TEMPERATURE_UNIT",
-            "label": "Temperature Unit",
+            "label": "Temperature units",
             "type": "select",
             "value": _temperature_unit(settings.get("temperature_unit"), DEFAULT_TEMPERATURE_UNIT),
             "options": [
-                {"value": "F", "label": "Fahrenheit (F)"},
-                {"value": "C", "label": "Celsius (C)"},
+                {"value": "F", "label": "Fahrenheit (°F)"},
+                {"value": "C", "label": "Celsius (°C)"},
             ],
             "description": "Normalize all Environment Core temperature readings to this unit, including selected integration sensors.",
         },
         {
             "key": "ENVIRONMENT_CURRENT_CONDITION_LIVE_SOURCE",
-            "label": "Current Card Readings Source",
+            "label": "Current readings source",
             "type": "select",
             "value": _display_source_value(settings.get("current_live_source"), live_options),
             "options": live_options,
-            "description": "Choose any provider or selected sensor source for the card's measured values: temperature, humidity, wind, and feels-like.",
+            "description": "Choose which source supplies the measured values in Current conditions.",
         },
         {
             "key": "ENVIRONMENT_CURRENT_CONDITION_CONDITION_SOURCE",
-            "label": "Current Card Artwork Source",
+            "label": "Condition text and artwork",
             "type": "select",
             "value": _text(settings.get("current_condition_source")) or "provider:weather_api",
             "options": _environment_display_source_options(provider_snapshots, selected_sensors, include_condition_only=True),
             "description": "Choose the source for condition text and sunny/rainy/cloudy artwork. WeatherAPI.com is the default condition provider.",
-        },
-        {
-            "key": "ENVIRONMENT_FORECAST_PROVIDER",
-            "label": "Forecast Provider",
-            "type": "select",
-            "value": _text(settings.get("forecast_provider")) or "weather_api",
-            "options": _forecast_provider_options(provider_snapshots),
-            "description": "Choose the forecast-capable provider. WeatherAPI.com is the only option right now, but this is ready for more providers.",
         },
     ]
 
@@ -417,7 +388,7 @@ def _retention_settings_field_rows(settings: Dict[str, Any]) -> List[Dict[str, A
     return [
         {
             "key": "ENVIRONMENT_STALE_AFTER_MINUTES",
-            "label": "Stale After Minutes",
+            "label": "Mark readings stale after (minutes)",
             "type": "number",
             "value": int(settings.get("stale_after_minutes") or DEFAULT_STALE_AFTER_MINUTES),
             "min": 1,
@@ -426,7 +397,7 @@ def _retention_settings_field_rows(settings: Dict[str, Any]) -> List[Dict[str, A
         },
         {
             "key": "ENVIRONMENT_HISTORY_LIMIT",
-            "label": "History Samples",
+            "label": "History samples to keep",
             "type": "number",
             "value": int(settings.get("history_limit") or DEFAULT_HISTORY_LIMIT),
             "min": 1,
@@ -730,7 +701,7 @@ def _unit_hint(flat: Iterable[Tuple[str, str, Any]], measurement: str, default: 
             continue
         if wanted and wanted not in path_clean:
             continue
-        text = _text(value).lower()
+        text = _text(value).lower().replace("°", "").strip()
         if text in {"f", "fahrenheit"}:
             return "F"
         if text in {"c", "celsius", "centigrade"}:
@@ -2544,6 +2515,53 @@ def _poll_weather_api(client: Any = None) -> Dict[str, Any]:
     }
 
 
+def _wunderground_forecast_reader(name: str):
+    module = integration_store_module.integration_module("wunderground", auto_restore=False)
+    return getattr(module, name, None)
+
+
+def _forecast_configured(provider: str, client: Any = None) -> Tuple[bool, str]:
+    if provider == "weather_api":
+        return _weather_api_configured(client)
+    if provider == "wunderground":
+        if not integration_store_module.get_integration_enabled(provider):
+            return False, "Enable Weather Underground in Integrations."
+        if not callable(_wunderground_forecast_reader("fetch_daily_forecast")):
+            return False, "Update the Weather Underground integration to use forecasts."
+        return _generic_integration_configured(provider, client)
+    return False, f"{_provider_label(provider)} does not expose forecast data to Environment Core."
+
+
+def _forecast_snapshot(provider: str, provider_snapshots: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    if provider == "weather_api":
+        return provider_snapshots.get(provider) or {}
+    if provider == "wunderground":
+        reader = _wunderground_forecast_reader("cached_daily_forecast")
+        if callable(reader):
+            try:
+                forecast = reader()
+            except Exception:
+                logger.debug("[Environment] Weather Underground forecast cache unavailable", exc_info=True)
+                return {}
+            if forecast.get("daily"):
+                return {
+                    "provider": provider, "model": forecast.get("station_id"), "received_at": forecast.get("fetched_at"),
+                    "daily": forecast["daily"], "attribution": forecast.get("attribution"),
+                }
+    return {}
+
+
+def _poll_wunderground_forecast(client: Any = None) -> Dict[str, Any]:
+    configured, message = _forecast_configured("wunderground", client)
+    if not configured:
+        return {"ok": False, "provider": "wunderground", "message": message}
+    try:
+        forecast = _wunderground_forecast_reader("fetch_daily_forecast")()
+    except Exception as exc:
+        return {"ok": False, "provider": "wunderground", "message": _text(exc) or "Weather Underground forecast unavailable."}
+    return {"ok": True, "provider": "wunderground", "message": f"Weather Underground forecast available for {len(forecast['daily'])} days."}
+
+
 def _poll_generic_integration(provider: str, client: Any = None) -> Dict[str, Any]:
     provider_key = _clean_key(provider)
     if not provider_key:
@@ -2638,6 +2656,8 @@ def _poll_enabled_integrations(client: Any = None) -> Dict[str, Any]:
         results.append(_poll_generic_integration(provider, client))
     if forecast_provider == "weather_api" and integration_store_module.get_integration_enabled("weather_api"):
         results.append(_poll_weather_api(client))
+    elif forecast_provider == "wunderground" and integration_store_module.get_integration_enabled("wunderground"):
+        results.append(_poll_wunderground_forecast(client))
     if not results:
         return {"ok": True, "message": "No integration sensors or forecast providers are enabled.", "results": []}
     stored = sum(int(result.get("reading_count") or 0) for result in results if result.get("ok"))
@@ -2973,6 +2993,9 @@ def _provider_status_rows(
     if _settings.get("include_ecowitt") and integration_store_module.get_integration_enabled("ecowitt"):
         configured, message = _generic_integration_configured("ecowitt", client)
         specs.append({"provider": "ecowitt", "configured": configured, "setup": message, "selected": "Station uploads"})
+    if forecast_provider == "wunderground":
+        configured, message = _forecast_configured("wunderground", client)
+        specs.append({"provider": "wunderground", "configured": configured, "setup": message, "selected": "Forecast Provider"})
     static_providers = {_clean_key(spec.get("provider")) for spec in specs}
     dynamic_providers = sorted(
         {
@@ -3241,10 +3264,12 @@ def _display_source_value(source: Any, groups: List[Dict[str, Any]]) -> str:
     return value if any(value == option["value"] for group in groups for option in group["options"]) else AUTOMATIC_SOURCE
 
 
-def _forecast_provider_options(provider_snapshots: Dict[str, Dict[str, Any]]) -> List[Dict[str, str]]:
-    weather_snapshot = provider_snapshots.get("weather_api") or {}
-    suffix = "ready" if weather_snapshot else "waiting"
-    return [{"value": "weather_api", "label": f"WeatherAPI.com ({suffix})"}]
+def _forecast_provider_options(selected: Any) -> List[Dict[str, str]]:
+    return [
+        {"value": provider, "label": _provider_label(provider)}
+        for provider in FORECAST_PROVIDERS
+        if provider == "weather_api" or selected == provider or callable(_wunderground_forecast_reader("fetch_daily_forecast"))
+    ]
 
 
 def _selected_sensor_display_snapshot(
@@ -3526,23 +3551,20 @@ def _weather_current_card_data_uri(condition_snapshot: Dict[str, Any], *, live_s
 
 
 def _weather_forecast_cards_data_uri(snapshot: Dict[str, Any], *, units: str) -> str:
-    days = _weatherapi_forecast_days(snapshot)[:5]
+    days = _forecast_daily_rows(snapshot, units=units)[:5]
     width = 1080
     height = 360
     gap = 18
     card_w = int((width - 72 - gap * max(0, len(days) - 1)) / max(1, len(days)))
     cards: List[str] = []
     for index, item in enumerate(days):
-        day = item.get("day") if isinstance(item.get("day"), dict) else {}
-        condition = day.get("condition") if isinstance(day.get("condition"), dict) else {}
-        condition_text = _text(condition.get("text")) or "Forecast"
+        condition_text = item["condition"] if item["condition"] != "-" else "Forecast"
         theme = _weather_condition_theme(condition_text)
         x = 36 + index * (card_w + gap)
         y = 52
-        high = _weatherapi_temp(day, "maxtemp_f", "maxtemp_c", units)
-        low = _weatherapi_temp(day, "mintemp_f", "mintemp_c", units)
-        rain = f"{_text(day.get('daily_chance_of_rain')) or '0'}%"
-        wind = _weatherapi_speed(day, "maxwind_mph", "maxwind_kph", units)
+        high, low, wind = item["high"], item["low"], item["wind"]
+        chance_label = "Precip" if snapshot.get("provider") == "wunderground" else "Rain"
+        chance = item.get("precip_chance", item["rain"])
         icon = _weather_condition_icon(theme["kind"], x=x + int(card_w * 0.18), y=y + 50, scale=0.5, ink="#ffffff", accent=theme["accent"])
         cards.append(
             f"""
@@ -3556,7 +3578,7 @@ def _weather_forecast_cards_data_uri(snapshot: Dict[str, Any], *, units: str) ->
     <text x="{x + 26}" y="{y + 172}" fill="{html_escape(theme['ink'])}" font-family="Inter, Arial, sans-serif" font-size="30" font-weight="800">{html_escape(high)}</text>
     <text x="{x + 26}" y="{y + 204}" fill="{html_escape(theme['ink'])}" font-family="Inter, Arial, sans-serif" font-size="20" opacity="0.88">Low {html_escape(low)}</text>
     <text x="{x + 26}" y="{y + 238}" fill="{html_escape(theme['ink'])}" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="700">{html_escape(condition_text[:22])}</text>
-    <text x="{x + 26}" y="{y + 270}" fill="{html_escape(theme['ink'])}" font-family="Inter, Arial, sans-serif" font-size="16" opacity="0.84">Rain {html_escape(rain)}   Wind {html_escape(wind)}</text>
+    <text x="{x + 26}" y="{y + 270}" fill="{html_escape(theme['ink'])}" font-family="Inter, Arial, sans-serif" font-size="16" opacity="0.84">{chance_label} {html_escape(chance)}   Wind {html_escape(wind)}</text>
   </g>
 """.strip()
         )
@@ -3608,12 +3630,8 @@ def _weatherapi_precip(day: Dict[str, Any], key_us: str, key_metric: str, units:
 
 
 def _weatherapi_daily_rows(snapshot: Dict[str, Any], *, units: str) -> List[Dict[str, str]]:
-    raw = snapshot.get("raw") if isinstance(snapshot.get("raw"), dict) else {}
-    forecast = raw.get("forecast") if isinstance(raw.get("forecast"), dict) else {}
     out: List[Dict[str, str]] = []
-    for item in forecast.get("forecastday") or []:
-        if not isinstance(item, dict):
-            continue
+    for item in _weatherapi_forecast_days(snapshot):
         day = item.get("day") if isinstance(item.get("day"), dict) else {}
         astro = item.get("astro") if isinstance(item.get("astro"), dict) else {}
         condition = day.get("condition") if isinstance(day.get("condition"), dict) else {}
@@ -3633,6 +3651,50 @@ def _weatherapi_daily_rows(snapshot: Dict[str, Any], *, units: str) -> List[Dict
             }
         )
     return out
+
+
+def _wunderground_daily_rows(snapshot: Dict[str, Any], *, units: str) -> List[Dict[str, str]]:
+    def measurement(value: Any, unit: str, scale: float = 1.0, offset: float = 0.0) -> str:
+        number = _as_float(value)
+        if number is None:
+            return "-"
+        label = _value_label(number * scale + offset, unit)
+        return label.replace(" %", "%") if unit == "%" else label
+
+    metric = units == "metric"
+    temperature = ("C", 1, 0) if metric else ("F", 1.8, 32)
+    precip = ("mm", 1) if metric else ("in", 1 / 25.4)
+    wind = ("km/h", 1) if metric else ("mph", 1 / 1.609344)
+    return [
+        {
+            "date": day["date"], "condition": _text(day.get("condition") or day.get("narrative")) or "-",
+            "high": measurement(day.get("high_c"), *temperature), "low": measurement(day.get("low_c"), *temperature),
+            "rain": measurement(day.get("rain_chance"), "%"), "snow": measurement(day.get("snow_chance"), "%"),
+            "precip_chance": measurement(day.get("precip_chance"), "%"), "precip": measurement(day.get("precip_mm"), *precip),
+            "wind": measurement(day.get("wind_kph"), *wind), "uv": measurement(day.get("uv"), ""),
+            "sunrise": day.get("sunrise") or "-", "sunset": day.get("sunset") or "-",
+        }
+        for day in snapshot.get("daily") or [] if isinstance(day, dict) and day.get("date")
+    ]
+
+
+def _forecast_units(provider: str, settings: Dict[str, Any], client: Any) -> str:
+    if provider == "wunderground":
+        return "metric" if settings.get("temperature_unit") == "C" else "us"
+    return _weatherapi_units(client)
+
+
+def _forecast_daily_rows(snapshot: Dict[str, Any], *, units: str) -> List[Dict[str, str]]:
+    if snapshot.get("provider") == "wunderground":
+        return _wunderground_daily_rows(snapshot, units=units)
+    return _weatherapi_daily_rows(snapshot, units=units)
+
+
+def _forecast_condition(snapshot: Dict[str, Any]) -> str:
+    if snapshot.get("provider") == "wunderground":
+        days = snapshot.get("daily") or []
+        return _text(days[0].get("condition") or days[0].get("narrative")) if days else "-"
+    return _reading_display(snapshot, "weather_api_condition")
 
 
 def _weatherapi_hourly_rows(snapshot: Dict[str, Any], *, units: str, limit: int = 24) -> List[Dict[str, str]]:
@@ -4020,21 +4082,69 @@ def _trend_image_field(
     }
 
 
-def _trend_card(*, card_id: str, title: str, detail: str, fields: List[Dict[str, Any]]) -> Dict[str, Any]:
-    return {
-        "id": card_id,
-        "group": "trend",
-        "title": title,
-        "subtitle": "Clean sensor history",
-        "detail": detail,
-        "sections": [
-            {
-                "label": "Tater Trends",
-                "inline": True,
-                "fields": fields,
-            }
-        ],
-    }
+def _environment_trend_cards(
+    history: List[Dict[str, Any]], ecowitt_added: bool, provider_snapshots: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    charts = []
+    if ecowitt_added:
+        for key, title, category in (
+            ("tempf", "Outdoor temperature", "temperature"),
+            ("tempinf", "Indoor temperature", "temperature"),
+            ("windspeedmph", "Wind speed", "wind"),
+            ("windgustmph", "Wind gust", "wind"),
+            ("maxdailygust", "Daily maximum wind gust", "wind"),
+            ("rainratein", "Rain rate", "rain"),
+            ("rrain_piezo", "Piezo rain rate", "rain"),
+            ("dailyrainin", "Rain today", "rain"),
+            ("drain_piezo", "Piezo rain today", "rain"),
+            ("lightning_num", "Lightning strikes", "lightning"),
+            ("lightning", "Lightning distance", "lightning"),
+        ):
+            charts.append(("ecowitt", key, title, category))
+    station = provider_snapshots.get("wunderground") or {}
+    for row in station.get("readings") or []:
+        category = row.get("category")
+        if row.get("key") and category in {"temperature", "humidity", "pressure", "wind", "rain"}:
+            title = {"temperature": "Outdoor temperature", "humidity": "Outdoor humidity"}.get(category, CATEGORY_LABELS[category])
+            charts.append(("wunderground", row["key"], title, category))
+    return [
+        {
+            "id": f"trend:{provider}:{key}", "group": "trend", "title": title,
+            "subtitle": _provider_label(provider), "hide_core_key": True,
+            "fields": [_trend_image_field(history, key, title, "", color_token=category, provider=provider)],
+        }
+        for provider, key, title, category in charts
+    ]
+
+
+def _current_display_snapshots(
+    settings: Dict[str, Any], snapshot: Dict[str, Any], provider_snapshots: Dict[str, Dict[str, Any]],
+    selected_sensors: List[Dict[str, Any]],
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    live_options = _environment_display_source_options(provider_snapshots, selected_sensors, include_condition_only=False)
+    live_source = _display_source_value(settings.get("current_live_source"), live_options)
+    return (
+        _display_snapshot_for_source(live_source, snapshot, provider_snapshots, selected_sensors),
+        _display_snapshot_for_source(settings.get("current_condition_source"), snapshot, provider_snapshots, selected_sensors),
+    )
+
+
+def _source_sample_time(snapshot: Dict[str, Any]) -> Optional[float]:
+    samples = [
+        _as_float(row.get("_source_sample_time") or row.get("_source_received_at"))
+        for row in snapshot.get("readings") or [] if isinstance(row, dict)
+    ]
+    return max((timestamp for timestamp in samples if timestamp), default=None) or _as_float(
+        snapshot.get("sample_time") or snapshot.get("received_at")
+    )
+
+
+def _source_freshness(sample: Optional[float], stale_after_minutes: int) -> Tuple[str, str]:
+    if not sample:
+        return "Waiting for readings", "muted"
+    if time.time() - sample > stale_after_minutes * 60:
+        return "Stale", "warning"
+    return "Live", "good"
 
 
 def _environment_manager_ui(
@@ -4042,11 +4152,14 @@ def _environment_manager_ui(
     history: List[Dict[str, Any]],
     client: Any = None,
     provider_snapshots: Optional[Dict[str, Dict[str, Any]]] = None,
+    *,
+    settings: Optional[Dict[str, Any]] = None,
+    selected_sensors: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    settings = _load_settings(client)
-    provider_snapshots = provider_snapshots if isinstance(provider_snapshots, dict) else _load_provider_snapshots(client)
+    settings = settings if settings is not None else _load_settings(client)
+    provider_snapshots = provider_snapshots if provider_snapshots is not None else _load_provider_snapshots(client)
     provider_status_rows = _provider_status_rows(settings, provider_snapshots, client)
-    selected_sensors = _load_selected_sensors(client)
+    selected_sensors = selected_sensors if selected_sensors is not None else _load_selected_sensors(client)
     candidate_cache = _load_candidate_cache(client)
     candidate_items = _available_sensor_candidates(candidate_cache.get("items") or [])
     ecowitt_added = settings["include_ecowitt"] and any(row.get("key") == ECOWITT_SOURCE_KEY for row in candidate_items)
@@ -4057,10 +4170,10 @@ def _environment_manager_ui(
     provider_summaries = snapshot.get("providers") if isinstance(snapshot.get("providers"), list) else []
     weather_snapshot = provider_snapshots.get("weather_api") or {}
     forecast_provider = _clean_key(settings.get("forecast_provider")) or "weather_api"
-    forecast_snapshot = provider_snapshots.get(forecast_provider) or {}
-    forecast_configured = _weather_api_configured(client)[0] if forecast_provider == "weather_api" else False
-    forecast_enabled = forecast_provider == "weather_api" and forecast_configured
+    forecast_snapshot = _forecast_snapshot(forecast_provider, provider_snapshots)
+    forecast_enabled, forecast_status = _forecast_configured(forecast_provider, client)
     weather_units = _weatherapi_units(client)
+    forecast_units = _forecast_units(forecast_provider, settings, client) if forecast_provider == "wunderground" else weather_units
     source_count = len(provider_summaries) if provider_summaries else (1 if snapshot else 0)
     grouped = _readings_by_category(snapshot)
     battery_rows = grouped.get("battery") or []
@@ -4106,6 +4219,7 @@ def _environment_manager_ui(
         ),
     )
     area_rows = _area_overview_rows(snapshot)
+    indoor_areas = [row for row in area_rows if _clean_key(row.get("area")) not in {"outside", "outdoor", "forecast"}]
     room_rows = []
     for row in _reading_rows_by_categories(snapshot, ("temperature", "humidity"), limit=32, exclude_providers=("weather_api",)):
         key = _clean_key(row.get("key"))
@@ -4117,20 +4231,10 @@ def _environment_manager_ui(
     air_light_rows = _reading_rows_by_categories(snapshot, ("solar", "air"), limit=18)
     source_health_rows = _source_health_rows(provider_status_rows)
     source_reading_points = _source_reading_points(provider_status_rows)
-    current_condition_snapshot = _display_snapshot_for_source(
-        settings.get("current_condition_source"),
-        snapshot,
-        provider_snapshots,
-        selected_sensors,
+    live_station_snapshot, current_condition_snapshot = _current_display_snapshots(
+        settings, snapshot, provider_snapshots, selected_sensors,
     )
-    live_station_snapshot = _display_snapshot_for_source(
-        _display_source_value(settings.get("current_live_source"), _environment_display_source_options(
-            provider_snapshots, selected_sensors, include_condition_only=False,
-        )),
-        snapshot,
-        provider_snapshots,
-        selected_sensors,
-    )
+    daily_forecast = _forecast_daily_rows(forecast_snapshot, units=forecast_units)
     current_condition_fields = (
         [
             {
@@ -4164,7 +4268,7 @@ def _environment_manager_ui(
         {"label": "Humidity", "value": _reading_display(snapshot, "humidity", _category_display(snapshot, "humidity"))},
         {"label": "Wind", "value": _reading_display(snapshot, "windspeedmph", _category_display(snapshot, "wind"))},
         {"label": "Rain Today", "value": _rain_today_display(snapshot)},
-        {"label": "Forecast", "value": _reading_display(forecast_snapshot, "weather_api_condition")},
+        {"label": "Forecast", "value": _forecast_condition(forecast_snapshot)},
         {"label": "Batteries", "value": battery_summary},
     ]
     overview_badges = [
@@ -4201,7 +4305,7 @@ def _environment_manager_ui(
                         "key": "weatherapi_daily_cards",
                         "label": "Daily Forecast Cards",
                         "type": "image",
-                        "src": _weather_forecast_cards_data_uri(forecast_snapshot, units=weather_units),
+                        "src": _weather_forecast_cards_data_uri(forecast_snapshot, units=forecast_units),
                         "alt": "Daily forecast cards",
                         "hide_label": True,
                         "read_only": True,
@@ -4371,11 +4475,21 @@ def _environment_manager_ui(
         }
     )
 
-    item_forms: List[Dict[str, Any]] = ([current_condition_card] if current_condition_card else []) + [
+    item_forms: List[Dict[str, Any]] = [{
+        "id": "overview:room_preview", "group": "weather_overview", "title": "Room readings",
+        "fields": [{
+            "key": "environment_area_overview", "label": "Room readings", "type": "table", "read_only": True,
+            "columns": [
+                {"key": "area", "label": "Room"}, {"key": "temperature", "label": "Temperature"},
+                {"key": "humidity", "label": "Humidity"},
+            ],
+            "rows": indoor_areas,
+        }],
+    }] + ([current_condition_card] if current_condition_card else []) + [
         {
             "id": "overview",
             "group": "overview",
-            "title": "Tater's Weather Patch",
+            "title": "Weather summary",
             "subtitle": f"{source_count} active source{'s' if source_count != 1 else ''}" if source_count else "Waiting for telemetry",
             "detail": (
                 f"The patch was last checked {_age_label(received_at)}."
@@ -4387,20 +4501,41 @@ def _environment_manager_ui(
             "sensor_title": "At a Glance",
             "sensor_rows": _sensor_rows(current_condition_rows, include_meta=False),
         },
-        forecast_visual_card,
+        {
+            "id": "overview:forecast_preview", "group": "weather_overview",
+            "title": "Next few days",
+            "fields": [{
+                "key": "weatherapi_daily_forecast", "label": "Next few days", "type": "table", "read_only": True,
+                "columns": [
+                    {"key": "date", "label": "Date"}, {"key": "condition", "label": "Condition"},
+                    {"key": "high", "label": "High"}, {"key": "low", "label": "Low"},
+                    {"key": "precip_chance" if forecast_provider == "wunderground" else "rain", "label": "Precipitation chance" if forecast_provider == "wunderground" else "Rain"},
+                ],
+                "rows": daily_forecast[:3],
+            }],
+        },
+        {
+            "id": "forecast:provider", "group": "forecast", "title": "Forecast provider",
+            "fields": [{
+                "key": "ENVIRONMENT_FORECAST_PROVIDER", "label": "Forecast provider", "type": "select",
+                "value": forecast_provider,
+                "options": _forecast_provider_options(forecast_provider),
+                "description": "Weather Underground forecasts the linked station’s location. WeatherAPI.com also supports named locations.",
+            }],
+            "save_action": "environment_save_settings", "save_label": "Save provider",
+        },
         {
             "id": f"forecast:{forecast_provider}",
             "group": "forecast",
-            "title": f"{_provider_label(forecast_provider)} Forecast",
+            "title": f"{len(daily_forecast)}-day forecast" if daily_forecast else "Daily forecast",
             "subtitle": (
-                f"Last forecast {_age_label(forecast_snapshot.get('received_at'))}"
+                f"{_text(forecast_snapshot.get('model')) or _provider_label(forecast_provider)} · Updated {_age_label(forecast_snapshot.get('received_at'))}"
                 if forecast_snapshot
                 else "Ready, waiting for forecast" if forecast_enabled else "Needs setup"
             ),
             "detail": (
-                _reading_display(forecast_snapshot, "weather_api_condition")
-                if forecast_snapshot
-                else f"Configure {_provider_label(forecast_provider)} in Settings > Integrations."
+                _text(forecast_snapshot.get("attribution")) or _forecast_condition(forecast_snapshot)
+                if forecast_snapshot else forecast_status
             ),
             "hero_badges": [
                 {"label": "Ready" if forecast_enabled else "Needs Setup", "tone": "good" if forecast_enabled else "warning"},
@@ -4431,15 +4566,16 @@ def _environment_manager_ui(
                                 {"key": "condition", "label": "Condition"},
                                 {"key": "high", "label": "High"},
                                 {"key": "low", "label": "Low"},
-                                {"key": "rain", "label": "Rain"},
-                                {"key": "snow", "label": "Snow"},
+                                *([{"key": "precip_chance", "label": "Precipitation Chance"}] if forecast_provider == "wunderground" else [
+                                    {"key": "rain", "label": "Rain"}, {"key": "snow", "label": "Snow"},
+                                ]),
                                 {"key": "precip", "label": "Precip"},
                                 {"key": "wind", "label": "Wind"},
                                 {"key": "uv", "label": "UV"},
                                 {"key": "sunrise", "label": "Sunrise"},
                                 {"key": "sunset", "label": "Sunset"},
                             ],
-                            "rows": _weatherapi_daily_rows(forecast_snapshot, units=weather_units),
+                            "rows": daily_forecast,
                             "read_only": True,
                         }
                     ],
@@ -4500,14 +4636,13 @@ def _environment_manager_ui(
                     ],
                 },
             ],
-            "run_action": "environment_poll_integrations",
-            "run_label": "Poll Forecast",
+            "run_action": "environment_poll_forecast",
+            "run_label": "Refresh forecast",
         },
         {
             "id": "source:runtime",
-            "group": "source",
-            "title": "Integration Sources",
-            "subtitle": "Polling and status",
+            "group": "source_tools",
+            "title": "Integration status",
             "detail": "Configured integrations contribute readings after their sensors are added to Environment Core.",
             "sections": [
                 {
@@ -4531,26 +4666,19 @@ def _environment_manager_ui(
                         }
                     ],
                 },
-                {
-                    "label": "Polling & Forecast",
-                    "inline": True,
-                    "fields": _source_runtime_field_rows(settings),
-                },
             ],
-            "save_action": "environment_save_settings",
-            "save_label": "Save Sources",
             "run_action": "environment_poll_integrations",
-            "run_label": "Poll Now",
+            "run_label": "Poll sources now",
         },
         {
             "id": "source:discovery",
-            "group": "source",
-            "title": "Sensor Discovery",
+            "group": "source_tools",
+            "title": "Sensor discovery",
             "subtitle": f"{len(candidate_items)} candidate{'s' if len(candidate_items) != 1 else ''}",
             "detail": (
                 f"Last discovery {_age_label(candidate_updated_at)}."
                 if candidate_updated_at
-                else "Run discovery after configuring integrations, then add the sensors you want in the Sources tab."
+                else "Find sensors from linked integrations, then choose the ones you want under Add source."
             ),
             "sections": [
                 {
@@ -4576,14 +4704,12 @@ def _environment_manager_ui(
                 }
             ],
             "run_action": "environment_discover_sensors",
-            "run_label": "Discover Sensors",
+            "run_label": "Discover sensors",
         },
         {
             "id": "settings:display",
             "group": "settings",
-            "title": "Display & Forecast",
-            "subtitle": "Overview card sources",
-            "detail": "Choose which sources drive the current conditions card and forecast panels.",
+            "title": "Display and readings",
             "sections": [
                 {
                     "label": "Card Sources",
@@ -4596,157 +4722,130 @@ def _environment_manager_ui(
                 }
             ],
             "save_action": "environment_save_settings",
-            "save_label": "Save Display",
+            "save_label": "Save display settings",
         },
         {
             "id": "settings:retention",
             "group": "settings",
-            "title": "History & Freshness",
-            "subtitle": "Graphs and stale indicators",
-            "detail": "Control how long readings stay fresh and how much history is kept for graphs.",
+            "title": "Polling and history",
             "sections": [
                 {
                     "label": "Storage",
                     "inline": True,
-                    "fields": _retention_settings_field_rows(settings),
+                    "fields": _source_runtime_field_rows(settings) + _retention_settings_field_rows(settings),
                 }
             ],
             "save_action": "environment_save_settings",
-            "save_label": "Save History",
+            "save_label": "Save polling and history",
             "run_action": "environment_clear_history",
             "run_label": "Clear History",
             "run_confirm": "Clear Environment Core weather history?",
         },
     ]
-    overview_insert_index = 2 if current_condition_card else 1
+    provider_card = next(item for item in item_forms if item["id"] == f"forecast:{forecast_provider}")
+    daily_section, *more_forecast_sections = provider_card["sections"]
+    provider_card["sections"] = [daily_section]
+    forecast_cards = [forecast_visual_card]
+    if forecast_provider == "weather_api":
+        forecast_cards.insert(0, {
+            "id": "forecast:weatherapi_details", "group": "forecast", "title": "Provider details",
+            "summary_rows": provider_card["summary_rows"], "sections": more_forecast_sections,
+        })
+    provider_card["summary_rows"] = []
+    forecast_index = item_forms.index(provider_card) + 1
+    item_forms[forecast_index:forecast_index] = forecast_cards
+    overview_insert_index = 3 if current_condition_card else 2
     item_forms[overview_insert_index:overview_insert_index] = overview_cards
 
     if ecowitt_added:
+        sample = _source_sample_time(provider_snapshots.get("ecowitt") or {})
+        status, tone = _source_freshness(sample, settings["stale_after_minutes"])
         item_forms.append({
             "id": f"source:{ECOWITT_SOURCE_KEY}", "group": "source", "title": "Ecowitt station uploads",
             "subtitle": "Ecowitt", "detail": "Station settings are managed in Integrations.",
-            "remove_action": "environment_remove_sensor_source", "remove_label": "Remove Source",
+            "hero_badges": [{"label": status, "tone": tone}],
+            "summary_rows": [{"label": "Last reading", "value": _age_label(sample) if sample else "No readings yet"}],
+            "remove_action": "environment_remove_sensor_source", "remove_label": "Remove from Environment",
             "remove_confirm": "Remove Ecowitt readings from Environment? The integration and its history will be kept.",
         })
-    for selection in selected_sensors:
+    for selection in sorted(selected_sensors, key=lambda row: _clean_key(row.get("provider")) != "wunderground"):
         key = _text(selection.get("key"))
         provider = _clean_key(selection.get("provider"))
         label = _text(selection.get("label")) or key
         area = _text(selection.get("area")) or "Unassigned"
         enabled = _as_bool(selection.get("enabled"), True)
+        selected_snapshot = _selected_sensor_display_snapshot(key, snapshot, selected_sensors)
+        sample = _source_sample_time(selected_snapshot)
+        status, tone = _source_freshness(sample, settings["stale_after_minutes"]) if enabled else ("Disabled", "muted")
         item_forms.append(
             {
                 "id": f"source:{key}",
                 "group": "source",
                 "title": label,
                 "subtitle": _provider_label(provider),
-                "detail": f"{area} - {CATEGORY_LABELS.get(_clean_key(selection.get('category')), _humanize_key(selection.get('category')) or 'Sensor')}",
-                "hero_badges": [
-                    {"label": "Enabled" if enabled else "Disabled", "tone": "good" if enabled else "muted"},
-                    {"label": area, "tone": "muted"},
-                ],
+                "hero_badges": [{"label": status, "tone": tone}],
                 "summary_rows": [
-                    {"label": "Provider", "value": _provider_label(provider)},
-                    {"label": "Sensor", "value": _text(selection.get("sensor_id")) or key},
                     {"label": "Area", "value": area},
+                    {"label": "Last reading", "value": _age_label(sample) if sample else "No readings yet"},
                     {"label": "Type", "value": CATEGORY_LABELS.get(_clean_key(selection.get("category")), _humanize_key(selection.get("category")) or "Sensor")},
+                    {"label": "Sensor", "value": _text(selection.get("sensor_id")) or key},
                 ],
+                "sensor_rows": _sensor_rows(selected_snapshot.get("readings") or []),
                 "fields": [
-                    {"key": "enabled", "label": "Enabled", "type": "checkbox", "value": enabled},
-                    {"key": "label", "label": "Display Name", "type": "text", "value": label},
+                    {"key": "label", "label": "Display name", "type": "text", "value": label},
+                    {"key": "enabled", "label": "Include in Environment", "type": "checkbox", "value": enabled},
                     {"key": "area", "label": "Area", "type": "text", "value": _text(selection.get("area")), "placeholder": "Office, Living Room, Outside"},
                 ],
                 "save_action": "environment_save_sensor_source",
-                "save_label": "Save Source",
+                "save_label": "Save source",
                 "remove_action": "environment_remove_sensor_source",
-                "remove_label": "Remove Source",
-                "remove_confirm": f"Remove {label} from Environment Core?",
+                "remove_label": "Remove from Environment",
+                "remove_confirm": f"Remove {label} from Environment? Its integration and saved history will be kept.",
             }
         )
 
     # Existing Ecowitt charts remain available for an active local station.
-    if ecowitt_added:
-        item_forms.extend([
-            _trend_card(
-                card_id="trend:temperature",
-                title="Temperature Graphs",
-                detail="Outdoor and indoor temperature from one consistent station. Missing and isolated bad readings are ignored.",
-                fields=[
-                    _trend_image_field(history, "tempf", "Outdoor Temperature", "Recent outdoor temperature trend.", color_token="temperature"),
-                    _trend_image_field(history, "tempinf", "Indoor Temperature", "Recent indoor temperature trend.", color_token="temperature"),
-                ],
-            ),
-            _trend_card(
-                card_id="trend:wind",
-                title="Wind Graphs",
-                detail="Sustained wind, gusts, and daily maximum gust using only genuine readings from one station.",
-                fields=[
-                    _trend_image_field(history, "windspeedmph", "Wind Speed", "Recent sustained wind speed.", color_token="wind"),
-                    _trend_image_field(history, "windgustmph", "Wind Gust", "Recent wind gust readings.", color_token="wind"),
-                    _trend_image_field(history, "maxdailygust", "Max Daily Gust", "Daily maximum wind gust.", color_token="wind"),
-                ],
-            ),
-            _trend_card(
-                card_id="trend:rain",
-                title="Rain Graphs",
-                detail="Rain rate and daily accumulation with empty or invalid samples left out of the trail.",
-                fields=[
-                    _trend_image_field(history, "rainratein", "Rain Rate", "Recent rain rate trend.", color_token="rain"),
-                    _trend_image_field(history, "rrain_piezo", "Piezo Rain Rate", "Recent piezo rain rate trend.", color_token="rain"),
-                    _trend_image_field(history, "dailyrainin", "Rain Today", "Daily rain accumulation trend.", color_token="rain"),
-                    _trend_image_field(history, "drain_piezo", "Piezo Rain Today", "Daily piezo rain accumulation trend.", color_token="rain"),
-                ],
-            ),
-            _trend_card(
-                card_id="trend:lightning",
-                title="Lightning Graphs",
-                detail="Lightning strike count and distance when supported, without invented points between readings.",
-                fields=[
-                    _trend_image_field(history, "lightning_num", "Lightning Strikes", "Recent reported lightning strike count.", color_token="lightning"),
-                    _trend_image_field(history, "lightning", "Lightning Distance", "Recent distance to lightning activity.", color_token="lightning"),
-                ],
-            ),
-        ])
-    station = provider_snapshots.get("wunderground") or {}
-    if station.get("readings"):
-        item_forms.append(_trend_card(
-            card_id="trend:wunderground", title="Weather Underground", detail="Data provided by Weather Underground.",
-            fields=[
-                _trend_image_field(history, row["key"], CATEGORY_LABELS[row["category"]],
-                                   "Recent station readings.", color_token=row["category"], provider="wunderground")
-                for row in station["readings"] if row.get("key") and row.get("category") in {"temperature", "humidity", "pressure", "wind", "rain"}
-            ],
-        ))
+    item_forms.extend(_environment_trend_cards(history, ecowitt_added, provider_snapshots))
+    for item in item_forms:
+        item["hide_core_key"] = True
 
     return {
         "kind": "settings_manager",
-        "title": "Environment Core · Tater Weather",
+        "title": "Environment",
         "stats_refresh_button": True,
         "stats_refresh_label": "Refresh",
         "empty_message": "Tater is waiting for the first environment reading.",
         "manager_tabs": [
-            {"key": "overview", "label": "Overview", "source": "items", "item_group": "overview"},
+            {"key": "overview", "label": "Overview", "source": "grouped_items", "groups": [
+                {"key": "weather_now", "label": "At a glance", "item_group": "weather_now", "selector": False},
+                {"key": "weather_details", "label": "All readings", "item_group": "overview", "selector": False},
+            ]},
             {"key": "forecast", "label": "Forecast", "source": "items", "item_group": "forecast"},
-            {"key": "trends", "label": "Tater Trends", "source": "items", "item_group": "trend"},
-            {"key": "add_source", "label": "Add Sensor", "source": "add_form"},
-            {"key": "sources", "label": "Sources", "source": "items", "item_group": "source", "selector": True},
+            {"key": "trends", "label": "Trends", "source": "items", "item_group": "trend", "selector": True,
+             "empty_message": "Trends appear once a weather station has reported readings."},
+            {"key": "sources", "label": "Sources", "source": "grouped_items", "groups": [
+                {"key": "active_sources", "label": "Active sources", "item_group": "source", "selector": True,
+                 "empty_message": "Use Add source to choose a linked weather station or sensor."},
+                {"key": "source_discovery", "label": "Discovery & status", "item_group": "source_tools", "selector": False},
+            ]},
             {"key": "settings", "label": "Settings", "source": "items", "item_group": "settings"},
+            {"key": "add_source", "label": "Add source", "source": "add_form"},
         ],
         "default_tab": "overview",
         "add_form": {
             "action": "environment_add_sensor_source",
-            "submit_label": "Add Sensor",
+            "submit_label": "Add source",
             "fields": [
                 {
                     "key": "sensor_key",
-                    "label": "Sensor",
+                    "label": "Available source",
                     "type": "select",
-                    "options": candidate_options or [{"value": "", "label": "Run Discover Sensors first"}],
-                    "description": "Choose a linked weather station or sensor. For other devices, use Sources → Sensor Discovery after setting up the integration.",
+                    "options": [{"value": "", "label": "Choose a source" if candidate_options else "No sources available"}, *candidate_options],
+                    "description": "Choose a linked station or sensor. To find more, open Sources → Discovery & status.",
                 },
-                {"key": "area", "label": "Area", "type": "text", "placeholder": "Office, Living Room, Outside, Back Porch"},
-                {"key": "label", "label": "Display Name", "type": "text", "placeholder": "Optional name override"},
-                {"key": "enabled", "label": "Enabled", "type": "checkbox", "value": True},
+                {"key": "label", "label": "Display name", "type": "text", "placeholder": "Use the source name"},
+                {"key": "area", "label": "Area", "type": "text", "placeholder": "Use the source area"},
+                {"key": "enabled", "label": "Include in Environment", "type": "checkbox", "value": True},
             ],
         },
         "item_forms": item_forms,
@@ -4757,31 +4856,37 @@ def get_htmlui_tab_data(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
     client = redis_client or globals().get("redis_client")
     provider_snapshots = _load_provider_snapshots(client)
     snapshot = _combined_snapshot(provider_snapshots)
-    weather_snapshot = provider_snapshots.get("weather_api") or {}
     history = _load_history(limit=96, client=client)
     settings = _load_settings(client)
-    received_at = snapshot.get("received_at") if snapshot else 0
-    stale_after_s = int(settings.get("stale_after_minutes") or DEFAULT_STALE_AFTER_MINUTES) * 60
-    stale = bool(received_at and (time.time() - float(received_at)) > stale_after_s)
-    provider_order = [*LATEST_PROVIDER_KEYS.keys()]
-    provider_order.extend(sorted(provider for provider in provider_snapshots if provider not in LATEST_PROVIDER_KEYS))
-    provider_labels = [_provider_label(provider) for provider in provider_order if provider_snapshots.get(provider)]
+    selected_sensors = _load_selected_sensors(client)
+    forecast_provider = settings["forecast_provider"]
+    forecast_snapshot = _forecast_snapshot(forecast_provider, provider_snapshots)
+    live, artwork = _current_display_snapshots(settings, snapshot, provider_snapshots, selected_sensors)
+    sample = _source_sample_time(live)
+    status, _tone = _source_freshness(sample, settings["stale_after_minutes"])
+    source_label = _text(live.get("model")) if _text(live.get("source_id")).startswith("display:") else _provider_label(live.get("provider"))
+    stats = [
+        {"label": "Condition", "value": _reading_display(artwork, "weather_api_condition", _category_display(artwork, "condition", ""))},
+        {"label": "Last Sample", "value": _age_label(sample) if sample else ""},
+        {"label": "Outdoor Temp", "value": _reading_display(live, "tempf", _category_display(live, "temperature"))},
+        {"label": "Humidity", "value": _reading_display(live, "humidity", _category_display(live, "humidity"))},
+        {"label": "Wind", "value": _reading_display(live, "windspeedmph", _category_display(live, "wind"))},
+        {"label": "Rain Today", "value": _rain_today_display(live)},
+        {"label": "Forecast", "value": _forecast_condition(forecast_snapshot)},
+        {"label": "Current readings", "value": source_label if live else "Waiting for readings"},
+        {"label": "Forecast provider", "value": _provider_label(forecast_provider)},
+        {"label": "Sources", "value": str(sum(1 for row in selected_sensors if _as_bool(row.get("enabled"), True)) + int(
+            settings["include_ecowitt"] and integration_store_module.get_integration_enabled("ecowitt")
+        ))},
+        {"label": "Status", "value": status},
+    ]
 
     return {
-        "summary": "Local environment telemetry from enabled integrations.",
-        "stats": [
-            {"label": "Sources", "value": ", ".join(provider_labels) if provider_labels else "Waiting"},
-            {"label": "Last Sample", "value": _age_label(received_at)},
-            {"label": "Outdoor Temp", "value": _reading_display(snapshot, "tempf", _category_display(snapshot, "temperature"))},
-            {"label": "Humidity", "value": _reading_display(snapshot, "humidity", _category_display(snapshot, "humidity"))},
-            {"label": "Wind", "value": _reading_display(snapshot, "windspeedmph", _category_display(snapshot, "wind"))},
-            {"label": "Forecast", "value": _reading_display(weather_snapshot, "weather_api_condition")},
-            {"label": "Rain Today", "value": _rain_today_display(snapshot)},
-            {"label": "Status", "value": "Stale" if stale else "Live" if snapshot else "Waiting"},
-        ],
+        "summary": "",
+        "stats": [row for row in stats if row["label"] not in {"Humidity", "Wind", "Rain Today"} or row["value"] != "-"],
         "items": [],
-        "empty_message": "No environment telemetry has reached Tater yet.",
-        "ui": _environment_manager_ui(snapshot, history, client, provider_snapshots),
+        "empty_message": "No environment readings yet.",
+        "ui": _environment_manager_ui(snapshot, history, client, provider_snapshots, settings=settings, selected_sensors=selected_sensors),
     }
 
 
@@ -4972,6 +5077,10 @@ def handle_htmlui_tab_action(*, action: str, payload: Dict[str, Any], redis_clie
         return _save_sensor_source(payload, client)
     if action_name == "environment_remove_sensor_source":
         return _remove_sensor_source(payload, client)
+    if action_name == "environment_poll_forecast":
+        if _load_settings(client)["forecast_provider"] == "wunderground":
+            return _poll_wunderground_forecast(client)
+        return _poll_weather_api(client)
     if action_name == "environment_poll_integrations":
         values = _action_values(payload)
         if values:
@@ -5409,7 +5518,8 @@ def _hydra_forecast_summary(
         low = _text(row.get("low")) or "-"
         rain = _text(row.get("rain")) or "-"
         wind = _text(row.get("wind")) or "-"
-        pieces.append(f"{date_text}: {condition}, high {high}, low {low}, rain {rain}, wind {wind}")
+        precip = f"precipitation chance {row['precip_chance']}" if "precip_chance" in row else f"rain {rain}"
+        pieces.append(f"{date_text}: {condition}, high {high}, low {low}, {precip}, wind {wind}")
     if not pieces:
         for row in hourly_rows[:8]:
             time_text = _text(row.get("time")) or "Hour"
@@ -5423,11 +5533,11 @@ def _hydra_forecast_summary(
 
 def _hydra_forecast_payload(args: Dict[str, Any], client: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
     settings = payload.get("settings") if isinstance(payload.get("settings"), dict) else _load_settings(client)
-    provider = _clean_key(settings.get("forecast_provider")) or "weather_api"
+    provider = _clean_key(args.get("provider")) or _clean_key(settings.get("forecast_provider")) or "weather_api"
     provider_label = _provider_label(provider)
     provider_snapshots = payload.get("provider_snapshots") if isinstance(payload.get("provider_snapshots"), dict) else {}
-    forecast_snapshot = provider_snapshots.get(provider) if isinstance(provider_snapshots.get(provider), dict) else {}
-    if provider != "weather_api":
+    forecast_snapshot = _forecast_snapshot(provider, provider_snapshots)
+    if provider not in FORECAST_PROVIDERS:
         return {
             "tool": "environment_conditions",
             "ok": False,
@@ -5437,7 +5547,7 @@ def _hydra_forecast_payload(args: Dict[str, Any], client: Any, payload: Dict[str
             "summary_for_user": f"{provider_label} does not expose forecast data to Environment Core yet.",
         }
     if not forecast_snapshot:
-        configured, message = _weather_api_configured(client)
+        configured, message = _forecast_configured(provider, client)
         detail = "Ready, waiting for forecast data." if configured else message
         return {
             "tool": "environment_conditions",
@@ -5450,8 +5560,8 @@ def _hydra_forecast_payload(args: Dict[str, Any], client: Any, payload: Dict[str
 
     units = _clean_key(args.get("units"))
     if units not in {"us", "metric"}:
-        units = _weatherapi_units(client)
-    daily_rows = _weatherapi_daily_rows(forecast_snapshot, units=units)
+        units = _forecast_units(provider, settings, client)
+    daily_rows = _forecast_daily_rows(forecast_snapshot, units=units)
     date_filter = _text(args.get("date"))
     if date_filter:
         daily_rows = [row for row in daily_rows if _text(row.get("date")) == date_filter]
@@ -5461,6 +5571,8 @@ def _hydra_forecast_payload(args: Dict[str, Any], client: Any, payload: Dict[str
     hourly_rows = _weatherapi_hourly_rows(forecast_snapshot, units=units, limit=hourly_limit)
     last = _age_label(forecast_snapshot.get("received_at"))
     stale_after_s = int(settings.get("stale_after_minutes") or DEFAULT_STALE_AFTER_MINUTES) * 60
+    if provider == "wunderground":
+        stale_after_s = max(stale_after_s, 3600)
     received_at = _as_float(forecast_snapshot.get("received_at"))
     stale = bool(received_at and (time.time() - float(received_at)) > stale_after_s)
     return {
@@ -5476,6 +5588,7 @@ def _hydra_forecast_payload(args: Dict[str, Any], client: Any, payload: Dict[str
             "units": units,
             "daily": daily_rows,
             "hourly": hourly_rows,
+            **({"attribution": forecast_snapshot["attribution"]} if forecast_snapshot.get("attribution") else {}),
         },
         "sources": payload.get("provider_status") or [],
         "summary_for_user": _hydra_forecast_summary(
@@ -5883,7 +5996,7 @@ def run(stop_event: Optional[object] = None) -> None:
             settings = _load_settings(redis_client)
             poll_seconds = int(settings.get("integration_poll_seconds") or DEFAULT_INTEGRATION_POLL_SECONDS)
             forecast_provider = _clean_key(settings.get("forecast_provider")) or "weather_api"
-            forecast_ready = forecast_provider == "weather_api" and _weather_api_configured(redis_client)[0]
+            forecast_ready = _forecast_configured(forecast_provider, redis_client)[0]
             integrations_enabled = any(
                 _clean_key(row.get("provider")) not in {"", "ecowitt", "weather_api"}
                 and _as_bool(row.get("enabled"), True)
