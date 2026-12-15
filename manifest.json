@@ -2,29 +2,6 @@
   "schema": 1,
   "verbas": [
     {
-      "id": "ace_music",
-      "name": "ACE Music",
-      "version": "1.0.1",
-      "min_tater_version": "247",
-      "description": "Turn a description or lyrics into an original song, jingle, or instrumental. Hear it on the requesting satellite or get an MP3 in chat. Powered by ACE Music (https://acemusic.ai).",
-      "portals": [
-        "voice_core",
-        "webui",
-        "discord",
-        "matrix",
-        "telegram"
-      ],
-      "notifier": false,
-      "settings_category": null,
-      "tags": [
-        "music",
-        "audio",
-        "generation"
-      ],
-      "entry": "verba/ace_music.py",
-      "sha256": "4208ee52169b6d2621f3b2702f95f8864002216f8fafba5c9c9c4a9af8ee9ea1"
-    },
-    {
       "id": "automatic_plugin",
       "name": "Automatic1111 Image",
       "version": "1.2.2",
@@ -1473,82 +1450,6 @@
       ],
       "entry": "verba/tater_assistant_support.py",
       "sha256": "800109a94e4c171699520c74aace84a3cfa504053d1b70d79edf0a1606fba681"
-    },
-    {
-      "id": "tater_edit_image",
-      "name": "Edit Image",
-      "version": "1.0.0",
-      "min_tater_version": "247",
-      "description": "Change an attached or recent chat image with Tater’s built-in image editing models.",
-      "portals": [
-        "webui",
-        "discord",
-        "matrix",
-        "telegram",
-        "voice_core",
-        "macos",
-        "tater_open_webui",
-        "little_spud"
-      ],
-      "notifier": false,
-      "settings_category": null,
-      "tags": [
-        "image",
-        "editing"
-      ],
-      "entry": "verba/tater_edit_image.py",
-      "sha256": "cceed49d03f5376432ba04e132d567d9329bddb2b7ba49142c69401de4500ac2"
-    },
-    {
-      "id": "tater_generate_image",
-      "name": "Generate Image",
-      "version": "1.0.0",
-      "min_tater_version": "247",
-      "description": "Create an original image from a description with Tater’s built-in image models.",
-      "portals": [
-        "webui",
-        "discord",
-        "matrix",
-        "telegram",
-        "voice_core",
-        "macos",
-        "tater_open_webui",
-        "little_spud"
-      ],
-      "notifier": false,
-      "settings_category": null,
-      "tags": [
-        "image",
-        "generation"
-      ],
-      "entry": "verba/tater_generate_image.py",
-      "sha256": "5c5b6a02da30b32c65d54a5fefc7f2bf4d9ac49622c5436bf08485bf8013d20e"
-    },
-    {
-      "id": "tater_generate_video",
-      "name": "Generate Video",
-      "version": "1.0.0",
-      "min_tater_version": "247",
-      "description": "Create a short video from a description or animate a photo or chat image with Tater’s built-in video models.",
-      "portals": [
-        "webui",
-        "discord",
-        "matrix",
-        "telegram",
-        "voice_core",
-        "macos",
-        "tater_open_webui",
-        "little_spud"
-      ],
-      "notifier": false,
-      "settings_category": null,
-      "tags": [
-        "video",
-        "generation",
-        "animation"
-      ],
-      "entry": "verba/tater_generate_video.py",
-      "sha256": "455a4a719fbbc91f446333ede4222e91f4dc033078d0e88a075aedba3bb2009b"
     },
     {
       "id": "tater_gits_add_feed",
