@@ -2,6 +2,29 @@
   "schema": 1,
   "verbas": [
     {
+      "id": "ace_music",
+      "name": "ACE Music",
+      "version": "1.0.1",
+      "min_tater_version": "247",
+      "description": "Turn a description or lyrics into an original song, jingle, or instrumental. Hear it on the requesting satellite or get an MP3 in chat. Powered by ACE Music (https://acemusic.ai).",
+      "portals": [
+        "voice_core",
+        "webui",
+        "discord",
+        "matrix",
+        "telegram"
+      ],
+      "notifier": false,
+      "settings_category": null,
+      "tags": [
+        "music",
+        "audio",
+        "generation"
+      ],
+      "entry": "verba/ace_music.py",
+      "sha256": "4208ee52169b6d2621f3b2702f95f8864002216f8fafba5c9c9c4a9af8ee9ea1"
+    },
+    {
       "id": "automatic_plugin",
       "name": "Automatic1111 Image",
       "version": "1.2.2",
