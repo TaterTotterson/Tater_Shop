@@ -210,11 +210,11 @@
       "id": "tater_tube",
       "name": "Tater Tube Core",
       "module_key": "tater_tube_core",
-      "version": "1.5.4",
+      "version": "1.6.0",
       "min_tater_version": "98.4",
-      "description": "Connect Tater to Tater Tube Server, keep Tater's Picks focused on the server catalog, explain each pick and the group as a whole, create a separate global Main Menu Message from cross-module activity, voice both with the user's TTS settings, and play the server's video library on compatible Tater screens and same-room TVs.",
+      "description": "Choose movies, TV and Retro games from viewing and play history. Add optional pixel art and spoken Watch and Play suggestions on Retro, prepare a separate Main Menu Message, and play the server's video library on compatible Tater screens and same-room TVs.",
       "settings_category": "Tater Tube Core Settings",
-      "required_settings_count": 9,
+      "required_settings_count": 10,
       "autostart_key": "tater_tube_core_running",
       "tags": [
         "tater-tube",
@@ -226,7 +226,7 @@
         "tts"
       ],
       "entry": "cores/tater_tube_core.py",
-      "sha256": "d7de2e695e4b099b4af2d18896a14d78a15dced4a6cb086df86bd895324177eb"
+      "sha256": "d4b58160e9324c2610da03dea4871068c9cd265b4559806cbef7828c110ab9ef"
     }
   ]
 }

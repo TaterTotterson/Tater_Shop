@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-16 — Tater Tube Core 1.6.0
+
+- Tater’s Picks now chooses games alongside movies and TV during the same
+  refresh. Play suggestions use the household’s Game Center playtime,
+  recent games and favorites. Each Retro device shows up to three games
+  it can run. Watch keeps all its movie and TV slots.
+- Optional **Retro pixel art** prepares scenes in the background when Tater
+  has a Generate model enabled. Retro shows original artwork while it waits.
+  The regular Tater Tube Player keeps its movie and TV artwork.
+- Fixed an issue that could silence spoken picks when the installed Tater
+  speech engine accepted different voice settings.
+
+Game recommendations and pixel art require matching support in Tater Tube
+Server and Tater Tube Retro. Existing movie and TV setups can update Core
+independently.
+
 ## 2026-12-13 — Core workspace and reliability updates
 
 - **Environment Core 1.6.10.** Refreshed current weather, forecast days, station

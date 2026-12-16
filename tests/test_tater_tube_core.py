@@ -1,5 +1,7 @@
 import importlib.util
 import asyncio
+import base64
+import threading
 import json
 import sys
 import types
@@ -19,6 +21,9 @@ class FakeRedis:
 
     def set(self, key, value):
         self.values[key] = value
+
+    def hget(self, key, field):
+        return self.hashes.get(key, {}).get(field)
 
     def hgetall(self, key):
         return dict(self.hashes.get(key) or {})
@@ -59,6 +64,150 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
     def test_reads_only_the_configured_first_name(self):
         client = FakeRedis({"tater:first_name": "  Totty Totterson  "})
         self.assertEqual(self.core._assistant_first_name(client), "Totty")
+
+    def test_voices_watch_and_play_with_installed_speech_options(self):
+        async def current(*, text, voice, backend, clone_audio, managed_language):
+            self.assertEqual(text, "How about watching A Movie? Or you could play A Game.")
+            self.assertEqual((voice, backend, clone_audio, managed_language), ("voice", "qwen", "clip", "English"))
+            return b"audio"
+
+        async def legacy(*, text, backend, chatterbox_speed_factor):
+            self.assertEqual(chatterbox_speed_factor, 1.1)
+            return b"legacy"
+
+        settings = types.ModuleType("speech_settings")
+        settings.get_speech_settings = lambda: {
+            "tts_voice": "voice", "tts_backend": "qwen", "tts_clone_audio": "clip",
+            "qwen_tts_language": "English", "chatterbox_tts_speed_factor": 1.1,
+        }
+        voice = types.ModuleType("speech_tts")
+        with patch.dict(sys.modules, {"speech_settings": settings, "speech_tts": voice}):
+            voice.synthesize_preview_wav = current
+            text = "How about watching A Movie? Or you could play A Game."
+            self.assertEqual(asyncio.run(self.core._synthesize_tts_wav(text)), b"audio")
+            voice.synthesize_preview_wav = legacy
+            self.assertEqual(asyncio.run(self.core._synthesize_tts_wav("Play A Game.")), b"legacy")
+
+    def test_retro_art_needs_a_generate_model_and_respects_opt_out(self):
+        client = FakeRedis()
+        self.assertEqual(self.core._retro_art_model({}, client), "")
+        client.hashes["tater:image_generation"] = {"edit": "local"}
+        self.assertEqual(self.core._retro_art_model({}, client), "")
+        client.hashes["tater:image_generation"]["generate"] = "local"
+        self.assertEqual(self.core._retro_art_model({"retro_pixel_art": "off"}, client), "")
+        data = self.core.get_htmlui_tab_data(redis_client=client)
+        self.assertIn("retro_pixel_art", json.dumps(data))
+
+    def test_retro_art_worker_uses_local_model_and_returns_only_pixel_thumbnail(self):
+        from io import BytesIO
+        from PIL import Image
+
+        client = FakeRedis()
+        client.hashes[self.core.SETTINGS_KEY] = {"server_url": "http://fixture", "token": "session"}
+        client.hashes["tater:image_generation"] = {"generate": "local"}
+        stop = threading.Event()
+        events = []
+        removed = []
+        prompts = []
+        image = BytesIO()
+        Image.new("RGB", (512, 512), "#f07020").save(image, "PNG")
+
+        async def render(prompt, *, mode):
+            prompts.append((prompt,mode))
+            return types.SimpleNamespace(item=types.SimpleNamespace(id="our-art"), image_bytes=image.getvalue())
+
+        def api(method, path, **kwargs):
+            events.append((method, path, kwargs["payload"]))
+            if path.endswith("/claim"):
+                return {"job": {"id": "j1", "title": "River Escape", "kind": "game", "genre": "RPG"}}
+            stop.set()
+            return {}
+
+        images = types.ModuleType("tater.images")
+        images.generation = types.SimpleNamespace(
+            selected_models=lambda _: {"generate": "local"}, require_model=lambda _: True,
+            render_image=render,
+        )
+        images.library = types.SimpleNamespace(delete_image=removed.append)
+        with patch.dict(sys.modules, {"tater.images": images}), patch.object(self.core, "_api_request", api):
+            asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=5))
+        self.assertEqual(events[0][2], {"profile_id": "household", "model": "local", "ready": True, "preload": True})
+        self.assertEqual(events[-1][1], "tater/core/retro-art/complete")
+        self.assertEqual(events[-1][2]["id"], "j1")
+        self.assertEqual(prompts[0][1], "generate")
+        self.assertIn("River Escape", prompts[0][0])
+        self.assertIn("pixel art", prompts[0][0])
+        self.assertEqual(removed, ["our-art"])
+        with Image.open(BytesIO(base64.b64decode(events[-1][2]["png"]))) as pixels:
+            self.assertEqual(pixels.size, (240,124))
+            self.assertEqual(pixels.mode, "P")
+            self.assertLessEqual(len(pixels.getcolors()),64)
+        self.assertIn("movie or TV series", self.core._retro_art_prompt({"title":"At Sea", "kind":"show"}))
+
+    def test_watch_and_play_share_a_refresh_but_not_their_prompts_or_slots(self):
+        client = FakeRedis()
+        client.hset(self.core.SETTINGS_KEY, mapping={"server_url": "http://tube.local", "token": "secret"})
+        client.set(self.core.CONTEXT_KEY, json.dumps({"events": []}))
+        history = [{"title": "River Walk", "seconds": 6400, "favorite": True, "genre": "RPG"}]
+        data = {
+            "candidates": [{"id": "m", "title": "At Sea", "media_type": "movie"}],
+            "game_history": history,
+            "game_candidates": [{"id": "opaque-a", "title": "Wild River", "genre": "RPG"},
+                                {"id": "opaque-b", "title": "Sail", "genre": "Puzzle"}],
+        }
+        published = []
+        prompts = []
+
+        def api(method, path, **kwargs):
+            if method == "GET":
+                self.assertIn("include_games=1", path)
+                return data
+            self.assertEqual(path, "tater/core/recommendations")
+            published.append(kwargs["payload"])
+            return {}
+
+        def model(loop, llm, system, payload, **kwargs):
+            prompts.append(payload)
+            if "game_candidates" in payload:
+                self.assertEqual(payload["game_history"], history)
+                self.assertNotIn("opaque-a", str(payload))
+                return {"games": [{"id": "invented"}, {"id": "g1", "reason": "More RPG quests like River Walk."},
+                                  {"id": "g1"}, {"id": "g2", "reason": "Try a puzzle."}]}
+            self.assertNotIn("game_history", payload)
+            return {"items": [{"candidate_id": "m"}], "picks_briefing": "Watch At Sea?"}
+
+        with patch.object(self.core, "_api_request", side_effect=api), \
+             patch.object(self.core, "_llm_json", side_effect=model), \
+             patch.object(self.core, "_generate_main_menu_message", return_value={}):
+            result = self.core._generate_recommendations_impl(None, None, client)
+            self.assertEqual(len(prompts), 2)
+            self.assertEqual(len(published), 1)
+            self.assertEqual([r["title"] for r in result["items"]], ["At Sea"])
+            self.assertEqual([r["title"] for r in result["game_picks"]], ["Wild River", "Sail"])
+            self.assertEqual(published[0]["game_picks"][0], {"id": "opaque-a", "reason": "More RPG quests like River Walk."})
+            self.assertEqual(published[0]["picks_briefing"], "Watch At Sea?")
+            self.assertEqual(len(self.core._recommendation_forms(result)), 3)
+            # A game library alone doesn't need a dummy Watch pick.
+            data["candidates"] = []
+            result = self.core._generate_recommendations_impl(None, None, client)
+            self.assertEqual(published[-1]["items"], [])
+            self.assertEqual(len(published[-1]["game_picks"]), 2)
+            self.assertEqual(len(prompts), 3)
+            self.assertIn("Watch · 0    Play · 2", str(self.core.get_htmlui_tab_data(redis_client=client)))
+            data["game_candidates"] = []
+            empty = self.core._generate_recommendations_impl(None, None, client)
+            self.assertFalse(self.core._all_picks(empty))
+            self.assertEqual(len(prompts), 3)
+            self.assertEqual(len(published), 2)
+            self.assertEqual(self.core._runtime(client)["recommendation_count"], "0")
+
+    def test_play_uses_alternates_and_excludes_previous_choices_when_possible(self):
+        data = {"game_candidates": [{"id": str(i), "title": "Game " + str(i)} for i in range(10)]}
+        with patch.object(self.core, "_llm_json", return_value={"games": [{"id": f"g{i}"} for i in range(1, 11)]}) as model:
+            games = self.core._select_games(None, None, data, [{"id": "0"}], "Tater")
+        self.assertEqual(len(games), 6)
+        self.assertNotIn("0", [g["id"] for g in games])
+        self.assertEqual(model.call_args.args[3]["game_history"], [])
 
     def test_defaults_to_tater(self):
         self.assertEqual(self.core._assistant_first_name(FakeRedis()), "Tater")
