@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-17 — Tater Tube Core 1.7.0
+
+- Tater’s Picks now runs once a day at **2 AM** on the computer running
+  Tater. Open **Schedule** to choose another time or repeat every few
+  hours. The old six-hour default switches to daily. Other saved intervals
+  stay in place. **Make Fresh Picks** still works whenever you want.
+- A new pairing gets its first picks right away. If Tater misses a refresh,
+  it catches up once when it comes back online. Daily picks last at least
+  26 hours so there’s time to prepare their replacements. If generation
+  fails, Tater retries once after 15 minutes, then waits for the next
+  scheduled refresh.
+- In daily mode, Retro starts new pixel art jobs for up to four hours after
+  each refresh. Players can use cached images all day. Activity sync and
+  spoken suggestions continue independently.
+- Overview shows the next refresh and a featured movie or show and game.
+  Browse **Watch** and **Play** separately, search by title and see why
+  Tater picked each one. Settings now groups art and voice, pick preferences,
+  activity and server controls.
+
 ## 2026-12-16 — Tater Tube Core 1.6.1
 
 - Retro pixel art now uses the setting, action, distinctive props and colors

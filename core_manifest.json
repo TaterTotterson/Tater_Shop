@@ -210,11 +210,11 @@
       "id": "tater_tube",
       "name": "Tater Tube Core",
       "module_key": "tater_tube_core",
-      "version": "1.6.1",
+      "version": "1.7.0",
       "min_tater_version": "98.4",
-      "description": "Choose movies, TV and Retro games from viewing and play history. Add optional pixel art and spoken Watch and Play suggestions on Retro, prepare a separate Main Menu Message, and play the server's video library on compatible Tater screens and same-room TVs.",
+      "description": "Schedule personalized picks for movies, TV and Retro games. Add optional pixel art, spoken suggestions and a main menu message. Play videos on compatible Tater screens and nearby TVs.",
       "settings_category": "Tater Tube Core Settings",
-      "required_settings_count": 10,
+      "required_settings_count": 12,
       "autostart_key": "tater_tube_core_running",
       "tags": [
         "tater-tube",
@@ -226,7 +226,7 @@
         "tts"
       ],
       "entry": "cores/tater_tube_core.py",
-      "sha256": "b2f25f5af558bf1e74199d5a82754ad52aee84892339ad3eb62f7bff3d3d3f4e"
+      "sha256": "2c8b224e8412aebd520f694b98465b1f95c3acc3cb31562d2a5ae4f2d5bd4d24"
     }
   ]
 }

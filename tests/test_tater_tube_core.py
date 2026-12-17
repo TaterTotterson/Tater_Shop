@@ -3,6 +3,8 @@ import asyncio
 import base64
 import threading
 import json
+import os
+import time
 import sys
 import types
 import unittest
@@ -56,6 +58,205 @@ def load_tater_tube_core():
     return module
 
 
+class TaterTubeScheduleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.core = load_tater_tube_core()
+
+    def setUp(self):
+        self.client = FakeRedis()
+        self.cfg = {"server_url": "http://fixture", "token": "private-token"}
+        self.runtime = {"generation_schema_version": str(self.core.GENERATION_SCHEMA_VERSION)}
+        self.client.hashes.update({self.core.SETTINGS_KEY: self.cfg, self.core.RUNTIME_KEY: self.runtime})
+
+    def save(self, **values):
+        return self.core.handle_htmlui_tab_action(
+            action="tater_tube_save_settings", payload={"values": values}, redis_client=self.client
+        )
+
+    def due(self, last, now):
+        self.runtime["last_recommendation_at"] = str(last.timestamp())
+        return self.core._next_recommendation_at(self.cfg, self.runtime, now.timestamp())
+
+    def test_old_six_hour_default_moves_to_two_am_and_tasks_agree(self):
+        self.cfg["recommendation_interval_hours"] = "6"
+        last = datetime(2026, 12, 17, 6, 7)
+        now = datetime(2026, 12, 17, 16)
+        expected = datetime(2026, 12, 18, 2).timestamp()
+        self.assertEqual(self.due(last, now), expected)
+        with patch.object(self.core.time, "time", return_value=now.timestamp()):
+            sync, picks = self.core.get_core_system_tasks(redis_client=self.client)["tasks"]
+            data = self.core.get_htmlui_tab_data(redis_client=self.client)
+        self.assertEqual(picks["next_run_at"], expected)
+        self.assertEqual(picks["interval_seconds"], 86400)
+        self.assertEqual(sync["interval_seconds"], 300)
+        self.assertEqual(data["stats"][0]["value"], self.core._format_time(expected))
+        self.assertEqual(self.core._pick_expiry_hours(self.cfg), 26)
+
+    def test_catch_up_once_then_stay_on_local_clock_after_restart_or_manual_run(self):
+        now = datetime(2026, 12, 17, 9, 15)
+        self.assertLess(self.due(datetime(2026, 12, 13, 4), now), now.timestamp())
+        for finished in (now, datetime(2026, 12, 17, 2), datetime(2026, 12, 17, 23, 42)):
+            self.assertEqual(self.due(finished, finished), datetime(2026, 12, 18, 2).timestamp())
+
+    def test_legacy_custom_interval_and_explicit_six_hour_mode(self):
+        self.cfg["recommendation_interval_hours"] = "12"
+        last = datetime(2026, 12, 17, 9)
+        self.assertEqual(self.due(last, last), last.timestamp() + 12 * 3600)
+        self.save(recommendation_schedule="interval", recommendation_interval_hours="6",
+                  recommendation_time="invalid hidden input")
+        self.assertEqual(self.due(last, last), last.timestamp() + 6 * 3600)
+        self.assertEqual(self.core._pick_expiry_hours(self.cfg), 24)
+
+    def test_save_applies_next_occurrence_without_starting_a_daytime_job(self):
+        now = datetime(2026, 12, 17, 13)
+        with patch.object(self.core.time, "time", return_value=now.timestamp()):
+            self.save(recommendation_schedule="daily", recommendation_time="9:15 am",
+                      recommendation_interval_hours="", token="untrusted")
+            self.assertEqual(self.cfg["recommendation_time"], "09:15")
+            self.assertEqual(self.cfg["token"], "private-token")
+            self.assertEqual(self.due(datetime(2026, 12, 17, 2), now), datetime(2026, 12, 18, 9, 15).timestamp())
+            self.save(recommendation_schedule="daily", recommendation_time="14:45")
+            self.assertEqual(self.due(datetime(2026, 12, 17, 2), now), datetime(2026, 12, 17, 14, 45).timestamp())
+            self.save(tts_enabled=False)
+            self.assertEqual(self.cfg["recommendation_time"], "14:45")
+
+    def test_invalid_schedule_rejected_without_partial_save(self):
+        before = self.cfg.copy()
+        for update in ({"recommendation_schedule": "other"}, {"recommendation_time": "25:30"},
+                       {"recommendation_time": ""}, {"recommendation_time": "12:67 PM"},
+                       {"recommendation_interval_hours": 0}, {"recommendation_interval_hours": 169}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.save(**update, tts_enabled=False)
+        self.assertEqual(self.cfg, before)
+        self.save(recommendation_schedule="daily", recommendation_time="12:00 AM")
+        self.assertEqual(self.cfg["recommendation_time"], "00:00")
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires local timezone support")
+    def test_spring_gap_and_repeated_fall_hour_only_run_once(self):
+        try:
+            with patch.dict(os.environ, {"TZ": "America/Chicago"}):
+                time.tzset()
+                spring = datetime(2026, 3, 8, 3)
+                self.assertEqual(self.due(datetime(2026, 3, 7, 2), spring), spring.timestamp())
+                self.assertEqual(self.due(spring, spring), datetime(2026, 3, 9, 2).timestamp())
+                self.cfg["recommendation_time"] = "01:30"
+                first = datetime(2026, 11, 1, 1, 30, fold=0)
+                second = first.replace(fold=1)
+                self.assertNotEqual(first.timestamp(), second.timestamp())
+                self.assertEqual(self.due(datetime(2026, 10, 31, 1, 31), first), first.timestamp())
+                self.assertEqual(self.due(first, second), datetime(2026, 11, 2, 1, 30).timestamp())
+        finally:
+            time.tzset()
+
+    def test_daily_art_window_follows_publication_and_keeps_cached_art_online(self):
+        now = datetime(2026, 12, 17, 12).timestamp()
+        self.runtime["last_recommendation_at"] = str(now - 5 * 3600)
+        stop = threading.Event()
+        def claim(method, path, **kwargs):
+            stop.set()
+            return {}
+
+        with patch.object(self.core.time, "time", return_value=now), \
+             patch.object(self.core, "_retro_art_model", return_value="local"), \
+             patch.object(self.core, "_api_request", side_effect=claim) as api:
+            asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, self.client), timeout=3))
+            request = api.call_args.kwargs["payload"]
+            self.assertFalse(request["ready"])
+            self.assertTrue(request["model"])
+            self.assertTrue(self.core._art_window_open({"recommendation_schedule": "interval"}, self.client))
+            self.runtime["last_recommendation_at"] = str(now - 1)
+            self.assertTrue(self.core._art_window_open(self.cfg, self.client))
+
+    def test_worker_crosses_daily_boundary_once_and_publishes_one_batch(self):
+        start = datetime(2026, 12, 17, 1, 59, 59).timestamp()
+        self.runtime.update(last_sync_at=str(start), last_recommendation_at=str(start - 23 * 3600))
+        self.core._save_json(self.client, self.core.CONTEXT_KEY, {"events": []})
+        stop = threading.Event()
+        now = [start]
+        posts = []
+
+        def tick(seconds):
+            now[0] += seconds
+            if now[0] >= start + 3:
+                stop.set()
+
+        def api(method, path, **kwargs):
+            if method == "GET":
+                return {"candidates": [{"id": "m", "title": "A comedy"}]}
+            posts.append((now[0], path, kwargs["payload"]))
+            return {}
+
+        with patch.object(self.core, "redis_client", self.client), \
+             patch.object(self.core, "_retro_art_worker"), \
+             patch.object(self.core, "_process_tts_request"), \
+             patch.object(self.core, "_api_request", side_effect=api), \
+             patch.object(self.core, "_llm_json", return_value={
+                 "items": [{"candidate_id": "m"}], "picks_briefing": "Watch a comedy?",
+             }), \
+             patch.object(self.core, "_generate_main_menu_message", return_value={}), \
+             patch.object(self.core.time, "sleep", side_effect=tick), \
+             patch.object(self.core.time, "time", side_effect=lambda: now[0]):
+            self.core.run(stop)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0][:2], (start + 1, "tater/core/recommendations"))
+        self.assertEqual(posts[0][2]["expires_in_hours"], 26)
+        self.assertEqual(self.core._next_recommendation_at(self.cfg, self.runtime, now[0]),
+                         datetime(2026, 12, 18, 2).timestamp())
+
+    def test_worker_retries_after_failure_without_hammering_the_model(self):
+        now = datetime(2026, 12, 17, 2).timestamp()
+        self.runtime["last_sync_at"] = str(now)
+        stop = threading.Event()
+        ticks = []
+        def tick(seconds):
+            ticks.append(seconds)
+            if len(ticks) == 3:
+                stop.set()
+        with patch.object(self.core, "redis_client", self.client), \
+             patch.object(self.core, "_retro_art_worker"), \
+             patch.object(self.core, "_process_tts_request") as voice, \
+             patch.object(self.core, "_generate_recommendations", side_effect=RuntimeError("busy")) as make, \
+             patch.object(self.core.time, "sleep", side_effect=tick), \
+             patch.object(self.core.time, "time", return_value=now), \
+             self.assertLogs(self.core.logger, "WARNING"):
+            self.core.run(stop)
+        make.assert_called_once()
+        self.assertEqual(voice.call_count, 3)
+        self.assertEqual(self.core._next_recommendation_at(self.cfg, self.runtime, now), now + 900)
+
+    def test_second_failure_waits_for_next_scheduled_run(self):
+        now = datetime(2026, 12, 17, 2, 1).timestamp()
+        first = self.core._recommendation_failure(self.cfg, self.runtime, RuntimeError("busy"), now)
+        self.core._save_hash(self.client, self.core.RUNTIME_KEY, first)
+        second = self.core._recommendation_failure(self.cfg, self.runtime, RuntimeError("busy"), now + 900)
+        self.core._save_hash(self.client, self.core.RUNTIME_KEY, second)
+        self.assertEqual(self.core._next_recommendation_at(self.cfg, self.runtime, now + 3600),
+                         datetime(2026, 12, 18, 2).timestamp())
+        self.save(recommendation_schedule="daily", recommendation_time="9 AM")
+        self.assertEqual(self.runtime["recommendation_retry_at"], "0")
+
+    def test_workspace_groups_settings_and_preserves_actions_while_paired(self):
+        self.core._save_json(self.client, self.core.RECOMMENDATIONS_KEY, {
+            "items": [{"title": "A Movie", "reason": "Watch it"}],
+            "game_picks": [{"title": "A Game", "reason": "Play it"}],
+        })
+        data = self.core.get_htmlui_tab_data(redis_client=self.client)
+        ui = data["ui"]
+        self.assertNotIn("private-token", json.dumps(data))
+        self.assertEqual(ui["workspace"]["default_tab"], "overview")
+        self.assertEqual({f["group"] for f in ui["item_forms"] if f["id"].startswith("pick:")}, {"watch", "play"})
+        fields = [field["key"] for item in ui["item_forms"] if item.get("save_action") == "tater_tube_save_settings"
+                  for field in item["fields"]]
+        self.assertCountEqual(fields, list(self.core.CORE_SETTINGS["required"]))
+        self.assertTrue(any(item.get("run_label") == "Make Fresh Picks" for item in ui["item_forms"]))
+        self.cfg.pop("token")
+        ui = self.core.get_htmlui_tab_data(redis_client=self.client)["ui"]
+        self.assertEqual(ui["workspace"]["default_tab"], "connect")
+        self.assertEqual(ui["add_form"]["action"], "tater_tube_pair")
+        self.assertFalse(any(item.get("run_action") for item in ui["item_forms"]))
+
+
 class TaterTubeCoreAssistantNameTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -105,6 +306,7 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
         client = FakeRedis()
         client.hashes[self.core.SETTINGS_KEY] = {"server_url": "http://fixture", "token": "session"}
         client.hashes["tater:image_generation"] = {"generate": "local"}
+        client.hashes[self.core.RUNTIME_KEY] = {"last_recommendation_at": str(time.time())}
         stop = threading.Event()
         events = []
         removed = []
@@ -571,6 +773,7 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
         finally:
             loop.close()
 
+        self.assertEqual(published_payload["expires_in_hours"], 26)
         self.assertIn("Super Mario 64", result["boot_summary"])
         self.assertEqual(published_payload["boot_summary"], result["boot_summary"])
         self.assertEqual(

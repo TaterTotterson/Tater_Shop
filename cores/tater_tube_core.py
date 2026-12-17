@@ -10,7 +10,8 @@ import logging
 import math
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlencode, urlparse
 
@@ -24,12 +25,11 @@ except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
     _get_primary_llm_client_from_env = get_llm_client_from_env
 
 
-__version__ = "1.6.1"
+__version__ = "1.7.0"
 MIN_TATER_VERSION = "98.4"
 CORE_DESCRIPTION = (
-    "Choose movies, TV and Retro games from viewing and play history. Add optional pixel art and spoken Watch and Play "
-    "suggestions on Retro, prepare a separate Main Menu Message, "
-    "and play the server's video library on compatible Tater screens and same-room TVs."
+    "Schedule personalized picks for movies, TV and Retro games. Add optional pixel art, spoken suggestions "
+    "and a main menu message. Play videos on compatible Tater screens and nearby TVs."
 )
 TAGS = ["tater-tube", "media", "games", "music", "recommendations", "context", "tts"]
 
@@ -46,67 +46,77 @@ CORE_SETTINGS = {
     "hydra_tools_require_running": False,
     "required": {
         "profile_id": {
-            "label": "Viewing Profile",
+            "label": "Household profile",
             "type": "text",
             "default": "household",
-            "description": "Server profile used for viewing context and recommendations.",
+            "description": "Use the profile ID from your Tube Server. Most homes can keep household.",
         },
         "poll_interval_seconds": {
-            "label": "Context Sync Interval (sec)",
+            "label": "Sync activity every (seconds)",
             "type": "number",
-            "default": 300,
-            "description": "How often Core refreshes viewing context from Tater Tube Server.",
+            "default": 300, "min": 30, "max": 86400,
+            "description": "300 seconds is five minutes. Syncing updates history without making new picks.",
+        },
+        "recommendation_schedule": {
+            "label": "How often to make picks",
+            "type": "select",
+            "options": ["daily", "interval"],
+            "default": "daily",
+            "description": "Choose a daily time or repeat every few hours.",
+        },
+        "recommendation_time": {
+            "label": "Daily start time",
+            "type": "text",
+            "default": "02:00",
+            "description": "Use the local time on the computer running Tater. Enter 2:00 AM or 02:00.",
         },
         "recommendation_interval_hours": {
-            "label": "Recommendation Interval (hours)",
+            "label": "Repeat every (hours)",
             "type": "number",
-            "default": 6,
-            "description": "How often Tater prepares a fresh recommendation batch.",
+            "default": 6, "min": 1, "max": 168,
+            "description": "Count from the last completed refresh. Choose 1 to 168 hours.",
         },
         "recommendation_count": {
-            "label": "Movie and TV picks",
+            "label": "Movies and TV shows",
             "type": "number",
-            "default": 8,
-            "description": "Movie and TV picks per batch (1–12). Retro game picks use play history and have separate slots.",
+            "default": 8, "min": 1, "max": 12,
+            "description": "Choose 1 to 12 Watch picks. Retro adds games separately using play history.",
         },
         "recommendation_expiry_hours": {
-            "label": "Picks Stay Fresh (hours)",
+            "label": "Keep picks for (hours)",
             "type": "number",
-            "default": 24,
-            "description": "How long a recommendation batch remains visible on players.",
+            "default": 24, "min": 1, "max": 168,
+            "description": "Fresh picks replace the old ones right away. Daily mode keeps picks for at least 26 hours.",
         },
         "candidate_limit": {
-            "label": "Recommendation Shortlist Size",
+            "label": "Shortlist size",
             "type": "number",
-            "default": 200,
-            "description": (
-                "Size of the rotating movie, series, and genre-balanced shortlist sent to the model. "
-                "Tater Tube Server considers the full catalog before building it."
-            ),
+            "default": 200, "min": 20, "max": 500,
+            "description": "Tube Server searches the whole library. Tater chooses from this many candidates.",
         },
         "prompt_context_enabled": {
-            "label": "Prompt Context Enabled",
+            "label": "Use viewing history in chat",
             "type": "checkbox",
             "default": True,
-            "description": "Let Tater use compact recent viewing context when it is relevant.",
+            "description": "Let Tater refer to recent viewing when it relates to a conversation.",
         },
         "prompt_context_max_chars": {
-            "label": "Prompt Context Max Characters",
+            "label": "History limit (characters)",
             "type": "number",
-            "default": 2400,
-            "description": "Maximum viewing-context text added to Hydra prompts.",
+            "default": 2400, "min": 512, "max": 12000,
+            "description": "Limit how much viewing history Tater adds to each chat.",
         },
         "retro_pixel_art": {
-            "label": "Retro pixel art",
+            "label": "Pixel art for Retro",
             "type": "checkbox",
             "default": True,
-            "description": "Use your primary language model to plan a scene from the title and catalog details. Tater’s local Generate model draws it. Turn off to keep original art.",
+            "description": "Draw scenes after each refresh with your local Generate model. Regular players keep the original art.",
         },
         "tts_enabled": {
-            "label": "Tater Tube Voice",
+            "label": "Spoken suggestions",
             "type": "checkbox",
             "default": True,
-            "description": "Voice Tater's Picks and the one-time global Main Menu Message.",
+            "description": "Read picks and the main menu message aloud on supported players.",
         },
     },
     "tags": TAGS,
@@ -119,42 +129,33 @@ CORE_WEBUI_TAB = {
 }
 
 # Optional presentation metadata for Tater’s shared core workspace renderer.
-CORE_WORKSPACE = {'schema': 1,
- 'icon': 'film',
- 'description': 'Picks, viewing context, and screens in one place.',
- 'default_tab': 'overview',
- 'primary_tab': 'connect',
- 'tab_order': ['overview', 'picks', 'main_menu', 'history', 'settings', 'connect'],
- 'views': {'overview': 'overview',
-           'picks': 'list',
-           'main_menu': 'stack',
-           'history': 'timeline',
-           'settings': 'stack'},
- 'field_groups': [{'label': 'Connection', 'terms': ['server', 'url', 'pin', 'name', 'profile']},
-                  {'label': 'Picks & context',
-                   'terms': ['recommendation',
-                             'pick',
-                             'context',
-                             'candidate',
-                             'prompt',
-                             'shortlist']},
-                  {'label': 'Voice & timing',
-                   'terms': ['voice', 'speech', 'poll', 'interval', 'sync', 'tts']}],
- 'screens': {'overview': {'layout': 'media',
-                          'label': 'Your media workspace',
-                          'icon': 'film',
-                          'context_label': 'Playback & voice'},
-             'picks': {'layout': 'picks',
-                       'label': 'Tater’s Picks',
-                       'icon': 'film',
-                       'unit': 'picks',
-                       'context_label': 'About this pick'},
-             'history': {'layout': 'timeline',
-                         'label': 'Recent viewing context',
-                         'icon': 'film',
-                         'unit': 'events'}},
- 'preview_fields': ['profile_id', 'tts_enabled', 'name'],
- 'edit_label': 'Edit connection'}
+CORE_WORKSPACE = {
+    "schema": 1,
+    "icon": "film",
+    "description": "Find something to watch or play and choose when Tater makes new picks.",
+    "default_tab": "overview",
+    "compact_header": True,
+    "primary_tab": "",
+    "tab_order": ["overview", "picks", "main_menu", "history", "schedule", "settings", "connect"],
+    "views": {"overview": "overview", "main_menu": "stack", "schedule": "stack", "settings": "stack"},
+    "field_groups": [],
+    "screens": {
+        "overview": {"layout": "media", "label": "Watch & play", "icon": "film",
+                     "context_label": "At a glance"},
+        "watch": {"layout": "sources", "inline_editor": True, "label": "Movies & TV", "icon": "film", "unit": "picks",
+                  "search_placeholder": "Find a movie or show…", "context_label": "Why Tater picked it",
+                  "compact_list": True},
+        "play": {"layout": "sources", "inline_editor": True, "label": "Retro games", "icon": "sparkles", "unit": "picks",
+                 "search_placeholder": "Find a game…", "context_label": "Why Tater picked it",
+                 "compact_list": True},
+        "history": {"layout": "timeline", "inline_editor": True, "label": "Recent activity", "icon": "activity",
+                    "unit": "events", "search_placeholder": "Find a title…", "compact_list": True,
+                    "context_label": "Activity details"},
+        "schedule": {"layout": "stack", "label": "Schedule", "icon": "calendar"},
+    },
+    "preview_fields": [],
+    "edit_label": "Edit settings",
+}
 CORE_WEBUI_TAB["workspace"] = CORE_WORKSPACE
 
 SETTINGS_KEY = "tater_tube_core_settings"
@@ -169,6 +170,11 @@ DEFAULT_PROFILE_ID = "household"
 REQUEST_TIMEOUT_SECONDS = 25
 TTS_MAX_TEXT_CHARS = 800
 GENERATION_SCHEMA_VERSION = 8
+_CLEAR_RECOMMENDATION_ERROR = {
+    "recommendation_retry_at": 0,
+    "recommendation_retry_pending": False,
+    "recommendation_error": "",
+}
 TATER_PICKS_ACTIVITY_SOURCES = {
     "local",
     "local_media",
@@ -532,6 +538,9 @@ def _retro_art_model(cfg: Dict[str, str], client: Any) -> str:
 # The model field is also the server's cache namespace. Change the suffix when
 # the drawing instructions change so existing installs refresh their thumbnails.
 _ART_STYLE = "scene-v2"
+# Match Tube Server's four-hour queue lifetime. Keep the heartbeat alive all
+# day so players can still retrieve the finished images between batches.
+_RETRO_ART_BATCH_SECONDS = 4 * 3600
 _ART_WIDTH, _ART_HEIGHT = 640, 320
 
 
@@ -705,6 +714,13 @@ async def _render_retro_art(job: Dict[str, Any]) -> str:
             logger.warning("[Tater Tube] Could not remove temporary image: %s", type(exc).__name__)
 
 
+def _art_window_open(cfg: Dict[str, str], client: Any) -> bool:
+    if _schedule_mode(cfg) == "interval":
+        return True
+    published = _as_float(_runtime(client).get("last_recommendation_at"))
+    return published > 0 and 0 <= time.time() - published < _RETRO_ART_BATCH_SECONDS
+
+
 async def _retro_art_loop(stop: threading.Event, client: Any) -> None:
     """Render one job at a time, independently of TTS, pairing and text picks."""
     task = None
@@ -740,7 +756,7 @@ async def _retro_art_loop(stop: threading.Event, client: Any) -> None:
                     last_status = status
                     # No polling on disabled installations after the off signal.
                     next_poll = time.monotonic() + 8
-                    ready = bool(model and not task)
+                    ready = bool(model and not task and _art_window_open(cfg, client))
                     if ready:
                         from tater.images import generation
                         try:
@@ -881,10 +897,99 @@ def _paired(settings: Dict[str, str]) -> bool:
     return bool(_text(settings.get("server_url")) and _text(settings.get("token")))
 
 
+def _clock_label(value: datetime) -> str:
+    return value.strftime("%I:%M %p").lstrip("0")
+
+
 def _format_time(timestamp: float) -> str:
     if timestamp <= 0:
-        return "never"
-    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+        return "Never"
+    try:
+        local = datetime.fromtimestamp(timestamp)
+    except (ValueError, OverflowError, OSError):
+        return "Unknown"
+    return f"{local:%b} {local.day} · {_clock_label(local)}"
+
+
+def _interval_hours(cfg: Dict[str, str]) -> int:
+    return _as_int(cfg.get("recommendation_interval_hours"), 6, 1, 168)
+
+
+def _schedule_mode(cfg: Dict[str, str]) -> str:
+    mode = _text(cfg.get("recommendation_schedule")).lower()
+    if mode in {"daily", "interval"}:
+        return mode
+    # Older installations saved the six-hour default alongside user settings.
+    return "interval" if _interval_hours(cfg) != 6 else "daily"
+
+
+@lru_cache(maxsize=32)
+def _parse_clock(value: str) -> Optional[datetime]:
+    compact = value.upper().replace(" ", "")
+    for pattern in ("%H:%M", "%I:%M%p", "%I%p"):
+        try:
+            return datetime.strptime(compact, pattern)
+        except ValueError:
+            continue
+    return None
+
+
+def _daily_clock(cfg: Dict[str, str]) -> datetime:
+    return _parse_clock(_text(cfg.get("recommendation_time"))) or datetime(1900, 1, 1, 2)
+
+
+def _schedule_label(cfg: Dict[str, str]) -> str:
+    if _schedule_mode(cfg) == "daily":
+        return "Daily at " + _clock_label(_daily_clock(cfg))
+    hours = _interval_hours(cfg)
+    return "Every hour" if hours == 1 else f"Every {hours} hours"
+
+
+def _next_daily_at(cfg: Dict[str, str], anchor: float) -> float:
+    # Resolve each calendar date in the host timezone. Use the first occurrence
+    # of a repeated hour, and roll a missing spring hour forward across the gap.
+    day = datetime.fromtimestamp(anchor).date()
+    target = datetime.combine(day, _daily_clock(cfg).time())
+    if target.timestamp() <= anchor:
+        target += timedelta(days=1)
+    return target.timestamp()
+
+
+def _recommendation_failure(
+    cfg: Dict[str, str], runtime: Dict[str, str], exc: Exception, now: float,
+) -> Dict[str, Any]:
+    # Retry a transient failure once. A broken model should not keep generating
+    # throughout the day, even on a first run with no successful batch yet.
+    if _schedule_mode(cfg) == "daily":
+        next_slot = _next_daily_at(cfg, now)
+    else:
+        next_slot = now + _interval_hours(cfg) * 3600
+    retry = not _as_bool(runtime.get("recommendation_retry_pending")) and now + 900 < next_slot
+    return {
+        "recommendation_retry_at": now + 900 if retry else next_slot,
+        "recommendation_retry_pending": retry,
+        "recommendation_error": _text(exc)[:500],
+    }
+
+
+def _next_recommendation_at(cfg: Dict[str, str], runtime: Dict[str, str], now: float) -> float:
+    """Return the first outstanding run. A successful catch-up covers every missed day."""
+    last = _as_float(runtime.get("last_recommendation_at"))
+    version = _as_int(runtime.get("generation_schema_version"), 0, 0, 100000)
+    if last <= 0 or version != GENERATION_SCHEMA_VERSION:
+        due = now  # Fill an empty library on first pairing or an incompatible upgrade.
+    elif _schedule_mode(cfg) == "interval":
+        due = last + _interval_hours(cfg) * 3600
+    else:
+        anchor = max(last, _as_float(cfg.get("recommendation_schedule_changed_at")))
+        due = _next_daily_at(cfg, anchor)
+    return max(due, _as_float(runtime.get("recommendation_retry_at")))
+
+
+def _pick_expiry_hours(cfg: Dict[str, str]) -> int:
+    # Leave room for a 25-hour local day and the time to generate the next batch.
+    minimum = 26 if _schedule_mode(cfg) == "daily" else 1
+    return _as_int(cfg.get("recommendation_expiry_hours"), 24, minimum, 168)
 
 
 def _sync_context_impl(client: Any = None) -> Dict[str, Any]:
@@ -1392,7 +1497,7 @@ def _select_watch(loop, llm_client, candidates, count, previous_picks, server_ev
             "candidates exist, while keeping the rest varied. Let the supplied local moment influence selection: "
             "weekday versus weekend, time of day, season, or a nearby holiday can matter, but only choose a "
             "seasonal title when it actually exists in the supplied catalog. The generated text is cached for "
-            "several hours, so summary, picks_briefing, and item reasons must remain accurate throughout that "
+            "a full day or longer, so summary, picks_briefing, and item reasons must remain accurate throughout that "
             "window: never mention a weekday, morning, afternoon, evening, tonight, today, or the current time. "
             "Write summary as a polished Tater Link message for a TV home-screen "
             "hero: one or two short friendly sentences under 38 words, naming at most one exact selected title. "
@@ -1506,6 +1611,12 @@ def _generate_recommendations_impl(
     count = _as_int(cfg.get("recommendation_count"), 8, 1, 12)
     candidate_limit = _as_int(cfg.get("candidate_limit"), 200, 20, 500)
     local_moment = _local_moment()
+    if _schedule_mode(cfg) == "daily":
+        # The overnight generation time is not the household's viewing time.
+        local_moment = {**local_moment, "time_of_day": "all day"}
+        local_moment.pop("local_datetime", None)
+        if local_moment.get("day_kind") == "weekend" and _daily_clock(cfg).hour < 12:
+            local_moment["weekend_morning"] = True
     previous_cache = _load_json(redis_obj, RECOMMENDATIONS_KEY, {})
     previous_picks = _previous_recommendation_picks(previous_cache)
     candidate_query = {
@@ -1567,6 +1678,7 @@ def _generate_recommendations_impl(
             _save_hash(redis_obj, RUNTIME_KEY, {
                 "status": "connected", "last_recommendation_at": now, "last_error": "",
                 "recommendation_count": 0, "generation_schema_version": GENERATION_SCHEMA_VERSION,
+                **_CLEAR_RECOMMENDATION_ERROR,
             })
             return cache
         raise ValueError("Tater Tube Server has no launchable recommendation candidates.")
@@ -1579,7 +1691,7 @@ def _generate_recommendations_impl(
         client=redis_obj,
     )
     main_menu_message = _text(main_menu.get("message"))[:650]
-    expires = _as_int(cfg.get("recommendation_expiry_hours"), 24, 1, 168)
+    expires = _pick_expiry_hours(cfg)
     published = _api_request(
         "POST",
         "tater/core/recommendations",
@@ -1618,6 +1730,7 @@ def _generate_recommendations_impl(
             "last_main_menu_message_at": _as_float(main_menu.get("generated_at"), now),
             "last_error": "",
             "recommendation_count": len(selections) + len(games),
+            **_CLEAR_RECOMMENDATION_ERROR,
             "generation_schema_version": GENERATION_SCHEMA_VERSION,
         },
     )
@@ -1646,7 +1759,8 @@ def get_core_system_tasks(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
     runtime = _runtime(client)
     paired = _paired(cfg)
     sync_interval = _as_int(cfg.get("poll_interval_seconds"), 300, 30, 86400)
-    recommendation_interval = _as_int(cfg.get("recommendation_interval_hours"), 6, 1, 168) * 3600
+    next_picks = _next_recommendation_at(cfg, runtime, time.time())
+    recommendation_interval = 86400 if _schedule_mode(cfg) == "daily" else _interval_hours(cfg) * 3600
     last_sync = _as_float(runtime.get("last_sync_at"), 0.0)
     last_recommendation = _as_float(runtime.get("last_recommendation_at"), 0.0)
     error = _text(runtime.get("last_error"))
@@ -1672,13 +1786,13 @@ def get_core_system_tasks(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
             {
                 "id": "recommendation_refresh",
                 "label": "Picks & Main Menu Refresh",
-                "description": "Chooses movies, TV and games from watch and play history and prepares the separate main menu message.",
+                "description": f"{_schedule_label(cfg)}. Refreshes Watch, Play and the main menu message.",
                 "interval_seconds": recommendation_interval,
                 "running": _TATER_TUBE_RECOMMEND_LOCK.locked(),
                 "started_at": _TATER_TUBE_RECOMMEND_STARTED_AT,
                 "finished_at": last_recommendation,
-                "next_run_at": last_recommendation + recommendation_interval if last_recommendation else 0.0,
-                "last_error": error,
+                "next_run_at": next_picks if paired else 0.0,
+                "last_error": _text(runtime.get("recommendation_error")) or error,
                 "available": paired,
                 "status": "idle" if paired else "waiting",
                 "requires_running": True,
@@ -1943,6 +2057,7 @@ def _history_forms(context: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not isinstance(event, dict):
             continue
         title = _text(event.get("title")) or "Untitled"
+        stamp = _event_timestamp(event)
         forms.append(
             {
                 "id": f"history:{index}",
@@ -1951,13 +2066,13 @@ def _history_forms(context: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "subtitle": " · ".join(
                     part
                     for part in [
-                        _text(event.get("media_type")),
-                        _text(event.get("state")),
-                        _text(event.get("source")),
+                        _text(event.get("media_type")).replace("_", " ").title(),
+                        _text(event.get("state")).capitalize(),
+                        _text(event.get("source")).replace("_", " ").title(),
                     ]
                     if part
                 ),
-                "detail": _text(event.get("occurred_at") or event.get("played_at")),
+                "detail": _format_time(stamp) if stamp > 0 else "",
             }
         )
     return forms
@@ -1972,19 +2087,17 @@ def _all_picks(recommendations):
 
 def _recommendation_forms(recommendations: Dict[str, Any]) -> List[Dict[str, Any]]:
     forms = []
-    for index, item in enumerate(_all_picks(recommendations)):
-        if not isinstance(item, dict):
-            continue
-        forms.append(
-            {
-                "id": f"pick:{index}",
-                "group": "picks",
+    for group, key in (("watch", "items"), ("play", "game_picks")):
+        for index, item in enumerate(recommendations.get(key) or []):
+            if not isinstance(item, dict):
+                continue
+            kind = _text(item.get("media_type")).replace("_", " ").title()
+            forms.append({
+                "id": f"pick:{group}:{index}", "group": group,
                 "title": _text(item.get("title")) or "Tater Pick",
-                "subtitle": " · ".join(
-                    part for part in [_text(item.get("media_type")), _text(item.get("reason"))] if part
-                ),
-            }
-        )
+                "subtitle": {"Tv": "TV show", "Series": "TV show"}.get(kind, kind),
+                "detail": _text(item.get("reason")),
+            })
     return forms
 
 
@@ -2022,14 +2135,14 @@ def _main_menu_message_forms(message: Dict[str, Any]) -> List[Dict[str, Any]]:
         {
             "id": "main_menu:current",
             "group": "main_menu",
-            "title": "Current Main Menu Message",
+            "title": "What your players say",
             "subtitle": (
                 f"Generated {_format_time(_as_float(message.get('generated_at')))}"
                 if _as_float(message.get("generated_at"))
                 else "Not generated yet"
             ),
             "detail": text
-            or "Generate a fresh message to give Tater cross-module activity context.",
+            or "Tater will suggest something to watch or play when new picks are ready.",
             "hero_badges": badges,
             "run_action": "tater_tube_recommend_now",
             "run_label": "Refresh Message & Picks",
@@ -2037,7 +2150,7 @@ def _main_menu_message_forms(message: Dict[str, Any]) -> List[Dict[str, Any]]:
         {
             "id": "main_menu:context",
             "group": "main_menu",
-            "title": "Global Activity Used",
+            "title": "What shaped this suggestion",
             "subtitle": f"{sum(_as_int(value, 0, 0, 100000) for value in source_counts.values())} recent events across {len(source_counts)} sources",
             "detail": source_detail
             or "Activity from Tater Tube modules, Game Center, PC Link, and Music Core will appear here.",
@@ -2051,6 +2164,90 @@ def _main_menu_message_forms(message: Dict[str, Any]) -> List[Dict[str, Any]]:
     ]
 
 
+def _setting_field(cfg, key, **extras):
+    field = CORE_SETTINGS["required"][key]
+    default = field["default"]
+    value = cfg.get(key, default)
+    if field["type"] == "number":
+        value = _as_int(value, default, field["min"], field["max"])
+    elif field["type"] == "checkbox":
+        value = _as_bool(value, default)
+    return {**field, "key": key, "value": value, **extras}
+
+
+def _settings_forms(cfg, runtime, next_label):
+    mode = _schedule_mode(cfg)
+    zone = datetime.now().astimezone().tzname() or "local time"
+    timing = [
+        _setting_field(
+            cfg, "recommendation_schedule", value=mode, presentation="cards", full_width=True,
+            description="", options=[
+                {"value": "daily", "label": "Once a day", "description": "Start at the same local time each day."},
+                {"value": "interval", "label": "Repeat every few hours", "description": "Count from the last refresh."},
+            ],
+        ),
+        _setting_field(cfg, "recommendation_time", value=_clock_label(_daily_clock(cfg)),
+                       label=f"Start time ({zone})", placeholder="2:00 AM",
+                       show_when={"key": "recommendation_schedule", "equals": "daily"}),
+        _setting_field(cfg, "recommendation_interval_hours",
+                       show_when={"key": "recommendation_schedule", "equals": "interval"}),
+    ]
+    return [
+        {
+            "id": "schedule:refresh", "group": "schedule", "title": "When to make fresh picks",
+            "subtitle": "Tater chooses movies, shows and games together, then draws any new Retro art. "
+                        "If Tater is offline, it catches up once when it returns.",
+            "summary_rows": [
+                {"label": "Saved schedule", "value": _schedule_label(cfg)},
+                {"label": "Next refresh", "value": next_label},
+                {"label": "Last refresh", "value": _format_time(_as_float(runtime.get("last_recommendation_at")))},
+            ],
+            "fields": timing,
+            "save_action": "tater_tube_save_settings", "save_label": "Save schedule",
+        },
+        {
+            "id": "settings:players", "group": "players", "title": "On your players",
+            "fields": [_setting_field(cfg, "retro_pixel_art"), _setting_field(cfg, "tts_enabled")],
+            "save_action": "tater_tube_save_settings", "save_label": "Save player settings",
+        },
+        {
+            "id": "settings:picks", "group": "selection", "title": "How Tater chooses picks",
+            "fields": [
+                _setting_field(cfg, "recommendation_count"),
+                _setting_field(cfg, "candidate_limit"),
+                _setting_field(cfg, "recommendation_expiry_hours", value=_pick_expiry_hours(cfg),
+                               min=26 if mode == "daily" else 1),
+            ],
+            "save_action": "tater_tube_save_settings", "save_label": "Save pick settings",
+        },
+        {
+            "id": "settings:core", "group": "activity", "title": "Activity & chat",
+            "fields": [
+                _setting_field(cfg, "profile_id", value=_profile_id(cfg)),
+                _setting_field(cfg, "poll_interval_seconds"),
+                _setting_field(cfg, "prompt_context_enabled"),
+                _setting_field(cfg, "prompt_context_max_chars",
+                               show_when={"key": "prompt_context_enabled", "equals": True}),
+            ],
+            "save_action": "tater_tube_save_settings", "save_label": "Save activity settings",
+        },
+    ]
+
+
+def _next_refresh_label(cfg, runtime):
+    if not _paired(cfg):
+        return "After pairing"
+    if _TATER_TUBE_RECOMMEND_LOCK.locked():
+        return "Making picks…"
+    now = time.time()
+    due = _next_recommendation_at(cfg, runtime, now)
+    if due <= now:
+        return "Due now"
+    if _as_float(runtime.get("recommendation_retry_at")) == due:
+        return "Retry · " + _format_time(due)
+    return _format_time(due)
+
+
 def get_htmlui_tab_data(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
     client = redis_client or globals().get("redis_client")
     cfg = _settings(client)
@@ -2059,191 +2256,141 @@ def get_htmlui_tab_data(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
     if isinstance(context, dict):
         context = {**context, "events": _combined_activity(context, client)}
     recommendations = _load_json(client, RECOMMENDATIONS_KEY, {})
+    if not isinstance(recommendations, dict):
+        recommendations = {}
     main_menu_message = _load_json(client, MAIN_MENU_MESSAGE_KEY, {})
     if not isinstance(main_menu_message, dict):
         main_menu_message = {}
     events = context.get("events") if isinstance(context, dict) and isinstance(context.get("events"), list) else []
     picks = _all_picks(recommendations)
-    game_count = len(recommendations.get("game_picks") or [])
+    game_count = sum(isinstance(row, dict) for row in recommendations.get("game_picks") or [])
     watch_count = len(picks) - game_count
     connected = _paired(cfg)
+    next_label = _next_refresh_label(cfg, runtime)
+    last_sync = _format_time(_as_float(runtime.get("last_sync_at")))
+    last_picks = _format_time(_as_float(runtime.get("last_recommendation_at")))
+    waiting = "Open Connect and enter the PIN from your Tater Tube Server."
     item_forms = [
         {
-            "id": "overview:connection",
-            "group": "overview",
-            "title": "Tater Tube Server",
-            "subtitle": "Connected" if connected else "Not paired",
-            "detail": _text(cfg.get("server_url")) or "Use the Connect tab with a server-generated PIN.",
-            "hero_badges": [
-                {"label": "CONNECTED" if connected else "PAIRING NEEDED", "tone": "good" if connected else "warn"},
-                {"label": f"{len(events)} activity events", "tone": "muted"},
-                {"label": f"{len(picks)} current picks", "tone": "muted"},
-                {"label": "PLAYER VOICE ON" if _as_bool(cfg.get("tts_enabled"), True) else "PLAYER VOICE OFF", "tone": "good" if _as_bool(cfg.get("tts_enabled"), True) else "muted"},
-            ],
-            "run_action": "tater_tube_sync_now",
-            "run_label": "Sync Now",
-        },
-        {
-            "id": "overview:main-menu",
-            "group": "overview",
-            "title": "Main Menu Message",
-            "subtitle": "Global Tater suggestion across every module",
-            "detail": _text(main_menu_message.get("message"))
-            or "No global Main Menu Message has been generated yet.",
-            "run_action": "tater_tube_recommend_now",
-            "run_label": "Refresh Message & Picks",
-        },
-        {
-            "id": "overview:recommend",
-            "group": "overview",
-            "title": "Tater's Picks",
+            "id": "overview:recommend", "group": "overview", "title": "Tater's Picks",
             "subtitle": f"Watch · {watch_count}    Play · {game_count}",
             "detail": _text(recommendations.get("picks_briefing"))
-            or ("Retro shows up to three compatible games on each device." if game_count else "No picks yet."),
+            or ("Your first picks will appear here after the next refresh." if connected else waiting),
+            "sensor_rows": [
+                {"label": label, "value": _text(rows[0].get("title"))}
+                for label, rows in [("Watch", recommendations.get("items")),
+                                    ("Play", recommendations.get("game_picks"))]
+                if rows and isinstance(rows[0], dict)
+            ],
             "run_action": "tater_tube_recommend_now",
             "run_label": "Make Fresh Picks",
         },
         {
-            "id": "settings:core",
-            "group": "settings",
-            "title": "Sync & Recommendation Settings",
-            "subtitle": f"Profile: {_profile_id(cfg)}",
-            "fields": [
-                {"key": "profile_id", "label": "Viewing Profile", "type": "text", "value": _profile_id(cfg)},
-                {
-                    "key": "poll_interval_seconds",
-                    "label": "Context Sync Interval (sec)",
-                    "type": "number",
-                    "value": _as_int(cfg.get("poll_interval_seconds"), 300, 30, 86400),
-                },
-                {
-                    "key": "recommendation_interval_hours",
-                    "label": "Recommendation Interval (hours)",
-                    "type": "number",
-                    "value": _as_int(cfg.get("recommendation_interval_hours"), 6, 1, 168),
-                },
-                {
-                    "key": "recommendation_count",
-                    "label": "Movie and TV picks",
-                    "type": "number",
-                    "value": _as_int(cfg.get("recommendation_count"), 8, 1, 12),
-                },
-                {
-                    "key": "recommendation_expiry_hours",
-                    "label": "Picks Stay Fresh (hours)",
-                    "type": "number",
-                    "value": _as_int(cfg.get("recommendation_expiry_hours"), 24, 1, 168),
-                },
-                {
-                    "key": "candidate_limit",
-                    "label": "Catalog Candidate Limit",
-                    "type": "number",
-                    "value": _as_int(cfg.get("candidate_limit"), 200, 20, 500),
-                },
-                {
-                    "key": "prompt_context_enabled",
-                    "label": "Prompt Context Enabled",
-                    "type": "checkbox",
-                    "value": _as_bool(cfg.get("prompt_context_enabled"), True),
-                },
-                {
-                    "key": "prompt_context_max_chars",
-                    "label": "Prompt Context Max Characters",
-                    "type": "number",
-                    "value": _as_int(cfg.get("prompt_context_max_chars"), 2400, 512, 12000),
-                },
-                {
-                    "key": "retro_pixel_art",
-                    "label": "Retro pixel art (uses Tater’s Generate model)",
-                    "type": "checkbox",
-                    "value": _as_bool(cfg.get("retro_pixel_art"), True),
-                },
-                {
-                    "key": "tts_enabled",
-                    "label": "Tater Tube Voice",
-                    "type": "checkbox",
-                    "value": _as_bool(cfg.get("tts_enabled"), True),
-                },
-            ],
-            "save_action": "tater_tube_save_settings",
-            "save_label": "Save Settings",
+            "id": "overview:main-menu", "group": "overview", "title": "Main menu message",
+            "detail": _text(main_menu_message.get("message"))
+            or "Your players will get a short suggestion with the next batch of picks.",
         },
         {
-            "id": "settings:disconnect",
-            "group": "settings",
-            "title": "Disconnect Core",
-            "subtitle": "Remove this Core's local server credential.",
-            "detail": "The server connection can also be revoked from Configuration → Tater.",
-            "run_action": "tater_tube_disconnect",
-            "run_label": "Disconnect",
-            "run_confirm": "Disconnect Tater Tube Core from the server?",
+            "id": "overview:connection", "group": "overview", "title": "Tater Tube Server",
+            "subtitle": _text(cfg.get("server_url")) if connected else waiting,
+            "hero_badges": [
+                {"label": "Paired" if connected else "Pairing needed", "tone": "good" if connected else "warn"},
+                {"label": f"{len(events)} recent events", "tone": "muted"},
+            ],
+            "run_action": "tater_tube_sync_now",
+            "run_label": "Sync activity",
+        },
+        *_settings_forms(cfg, runtime, next_label),
+    ]
+    pairing_fields = [
+        {
+            "key": "server_url",
+            "label": "Tater Tube Server URL",
+            "type": "text",
+            "required": True,
+            "value": _text(cfg.get("server_url")),
+            "placeholder": "http://tater-tube-server:8080",
+        },
+        {
+            "key": "name",
+            "label": "Core Name",
+            "type": "text",
+            "value": _text(cfg.get("core_name")) or "Tater",
+        },
+        {
+            "key": "pin",
+            "label": "6-digit pairing PIN",
+            "description": "On your Tube Server, open Configuration → Tater to create a PIN.",
+            "type": "text",
+            "required": True,
+            "value": "",
         },
     ]
-    item_forms.extend(
-        _main_menu_message_forms(
-            main_menu_message if isinstance(main_menu_message, dict) else {}
-        )
-    )
+    if connected:
+        item_forms.append({
+            "id": "settings:disconnect", "group": "server", "title": "Paired server",
+            "subtitle": _text(cfg.get("server_url")),
+            "detail": "Disconnect to remove this Core’s pairing and local history. Your server library stays intact.",
+            "hero_badges": [{"label": "Paired", "tone": "good"}],
+            "run_action": "tater_tube_disconnect", "run_label": "Disconnect",
+            "run_confirm": "Disconnect Tater Tube Core from the server and clear its local picks and history?",
+        })
+        item_forms.append({
+            "id": "settings:pair", "group": "server", "title": "Pair with another server",
+            "fields": pairing_fields, "save_action": "tater_tube_pair", "save_label": "Pair with server",
+        })
+    item_forms.extend(_main_menu_message_forms(main_menu_message))
     item_forms.extend(_history_forms(context if isinstance(context, dict) else {}))
-    item_forms.extend(_recommendation_forms(recommendations if isinstance(recommendations, dict) else {}))
+    item_forms.extend(_recommendation_forms(recommendations))
+    for form in item_forms:
+        form["hide_core_key"] = True
+        if not connected:
+            form.pop("run_action", None)
     return {
-        "summary": "Global Main Menu guidance plus server-focused Tater's Picks and narration.",
+        "summary": "Choose what to watch or play and when Tater makes new picks.",
         "stats": [
-            {"label": "Status", "value": "Connected" if connected else "Not Paired"},
-            {"label": "Activity Events", "value": len(events)},
-            {"label": "Current Picks", "value": len(picks)},
-            {
-                "label": "Main Menu Message",
-                "value": "Ready" if _text(main_menu_message.get("message")) else "Not Generated",
-            },
-            {"label": "Last Sync", "value": _format_time(_as_float(runtime.get("last_sync_at")))},
-            {"label": "Last Picks", "value": _format_time(_as_float(runtime.get("last_recommendation_at")))},
+            {"label": "Next refresh", "value": next_label},
+            {"label": "Schedule", "value": _schedule_label(cfg)},
+            {"label": "Last picks", "value": last_picks},
+            {"label": "Last sync", "value": last_sync},
+            {"label": "Player voice", "value": "On" if _as_bool(cfg.get("tts_enabled"), True) else "Off"},
+            {"label": "Retro art", "value": "Pixel art" if _as_bool(cfg.get("retro_pixel_art"), True) else "Original"},
         ],
         "items": [],
-        "empty_message": "Pair Tater Tube Core to begin.",
+        "empty_message": "No activity yet." if connected else waiting,
         "ui": {
             "kind": "settings_manager",
             "title": "Tater Tube Core",
-            "default_tab": "overview",
+            "live_updates": True, "poll_interval_ms": 10000,
+            "workspace": {**CORE_WORKSPACE, "default_tab": "overview" if connected else "connect"},
+            "default_tab": "overview" if connected else "connect",
             "manager_tabs": [
                 {"key": "overview", "label": "Overview", "source": "items", "item_group": "overview"},
-                {"key": "main_menu", "label": "Main Menu Message", "source": "items", "item_group": "main_menu"},
-                {"key": "history", "label": "Activity Context", "source": "items", "item_group": "history"},
-                {"key": "picks", "label": "Tater's Picks", "source": "items", "item_group": "picks"},
-                {"key": "settings", "label": "Settings", "source": "items", "item_group": "settings"},
-                {"key": "connect", "label": "Connect", "source": "add_form"},
+                {"key": "picks", "label": "Tater’s Picks", "source": "grouped_items",
+                 "group_label": "Pick type", "groups": [
+                    {"key": "watch", "label": f"Watch · {watch_count}", "item_group": "watch", "preview": True,
+                     "empty_message": "Movie and TV picks will appear here after a refresh."},
+                    {"key": "play", "label": f"Play · {game_count}", "item_group": "play", "preview": True,
+                     "empty_message": "Play a few games in Game Center to give Tater a starting point."},
+                ]},
+                {"key": "main_menu", "label": "Main menu", "source": "items", "item_group": "main_menu",
+                 "preview": True},
+                {"key": "history", "label": "Activity", "source": "items", "item_group": "history", "preview": True,
+                 "empty_message": "Synced viewing and play history will appear here."},
+                {"key": "schedule", "label": "Schedule", "source": "items", "item_group": "schedule"},
+                {"key": "settings", "label": "Settings", "source": "grouped_items",
+                 "group_label": "Settings", "groups": [
+                    {"key": "players", "label": "Art & voice", "item_group": "players", "selector": False},
+                    {"key": "selection", "label": "Picks", "item_group": "selection", "selector": False},
+                    {"key": "activity", "label": "Activity & chat", "item_group": "activity", "selector": False},
+                    *([{"key": "server", "label": "Server", "item_group": "server", "selector": False}]
+                      if connected else []),
+                ]},
+                *([] if connected else [{"key": "connect", "label": "Connect", "source": "add_form"}]),
             ],
-            "item_fields_dropdown": True,
-            "item_fields_dropdown_label": "Details",
-            "item_fields_popup": True,
-            "item_fields_popup_label": "Details",
             "item_forms": item_forms,
-            "add_form": {
-                "action": "tater_tube_pair",
-                "submit_label": "Pair Tater Core",
-                "fields": [
-                    {
-                        "key": "server_url",
-                        "label": "Tater Tube Server URL",
-                        "type": "text",
-                        "required": True,
-                        "value": _text(cfg.get("server_url")),
-                        "placeholder": "http://tater-tube-server:8080",
-                    },
-                    {
-                        "key": "name",
-                        "label": "Core Name",
-                        "type": "text",
-                        "value": _text(cfg.get("core_name")) or "Tater",
-                    },
-                    {
-                        "key": "pin",
-                        "label": "6-digit Pairing PIN",
-                        "type": "text",
-                        "required": True,
-                        "value": "",
-                    },
-                ],
+            "add_form": {} if connected else {
+                "action": "tater_tube_pair", "submit_label": "Pair with server", "fields": pairing_fields,
             },
         },
     }
@@ -2295,7 +2442,10 @@ def handle_htmlui_tab_action(
                 "token": _text(paired.get("token")),
             },
         )
-        _save_hash(client, RUNTIME_KEY, {"status": "connected", "last_error": ""})
+        _save_hash(client, RUNTIME_KEY, {
+            "status": "connected", "last_error": "", "last_recommendation_at": 0,
+            **_CLEAR_RECOMMENDATION_ERROR,
+        })
         try:
             _sync_context(client)
         except Exception as exc:
@@ -2310,21 +2460,43 @@ def handle_htmlui_tab_action(
         return {"ok": True, "message": "Tater Tube Core disconnected locally."}
 
     if action_name == "tater_tube_save_settings":
-        allowed = {
-            "profile_id",
-            "poll_interval_seconds",
-            "recommendation_interval_hours",
-            "recommendation_count",
-            "recommendation_expiry_hours",
-            "candidate_limit",
-            "prompt_context_enabled",
-            "prompt_context_max_chars",
-            "tts_enabled",
-            "retro_pixel_art",
-        }
-        updates = {key: values.get(key) for key in allowed if key in values}
+        allowed = CORE_SETTINGS["required"]
+        cfg = _settings(client)
+        updates = {key: values[key] for key in allowed if key in values}
+        mode = _text(updates.get("recommendation_schedule", _schedule_mode(cfg))).lower()
+        if mode not in {"daily", "interval"}:
+            raise ValueError("Choose once a day or an interval.")
+        # The shared editor also submits hidden inputs. Leave the inactive
+        # schedule intact so switching back restores the user's previous choice.
+        if "recommendation_schedule" in updates:
+            updates["recommendation_schedule"] = mode
+            updates.pop("recommendation_time" if mode == "interval" else "recommendation_interval_hours", None)
+        if "recommendation_time" in updates:
+            clock = _parse_clock(_text(updates["recommendation_time"]))
+            if clock is None:
+                raise ValueError("Enter a valid start time, such as 2:00 AM or 14:30.")
+            updates["recommendation_time"] = clock.strftime("%H:%M")
+        for key, value in updates.items():
+            field = allowed[key]
+            if field["type"] == "number":
+                low, high = field["min"], field["max"]
+                if key == "recommendation_expiry_hours" and mode == "daily":
+                    low = 26
+                if not _text(value).isdecimal() or not low <= int(value) <= high:
+                    raise ValueError(f"{field['label']} needs a whole number from {low} to {high}.")
+        updated_cfg = {**cfg, **updates}
+        mode = _schedule_mode(updated_cfg)
+        timing = _daily_clock if mode == "daily" else _interval_hours
+        changed = mode != _schedule_mode(cfg) or timing(cfg) != timing(updated_cfg)
+        if changed and mode == "daily":
+            # Saving an earlier time must not launch an unscheduled daytime batch.
+            updates["recommendation_schedule_changed_at"] = time.time()
         _save_hash(client, SETTINGS_KEY, updates)
-        return {"ok": True, "message": "Tater Tube Core settings saved."}
+        if changed:
+            _save_hash(client, RUNTIME_KEY, _CLEAR_RECOMMENDATION_ERROR)
+        if "recommendation_schedule" in updates:
+            return {"ok": True, "message": "Schedule saved. " + _schedule_label(updated_cfg) + "."}
+        return {"ok": True, "message": "Tater Tube settings saved."}
 
     if action_name == "tater_tube_sync_now":
         context = _sync_context(client)
@@ -2372,13 +2544,6 @@ def run(stop_event: Optional[object] = None) -> None:
             runtime = _runtime()
             now = time.time()
             poll_interval = _as_int(cfg.get("poll_interval_seconds"), 300, 30, 86400)
-            recommendation_interval = (
-                _as_int(cfg.get("recommendation_interval_hours"), 6, 1, 168) * 3600
-            )
-            generation_schema_outdated = (
-                _as_int(runtime.get("generation_schema_version"), 0, 0, 100000)
-                != GENERATION_SCHEMA_VERSION
-            )
             try:
                 try:
                     _process_tts_request(loop)
@@ -2394,13 +2559,17 @@ def run(stop_event: Optional[object] = None) -> None:
                 if now - _as_float(runtime.get("last_sync_at")) >= poll_interval:
                     _sync_context()
                     runtime = _runtime()
-                if generation_schema_outdated or (
-                    now - _as_float(runtime.get("last_recommendation_at"))
-                    >= recommendation_interval
-                ):
-                    if llm_client is None:
-                        llm_client = _get_primary_llm_client_from_env()
-                    _generate_recommendations(loop, llm_client)
+                if (not _TATER_TUBE_RECOMMEND_LOCK.locked()
+                        and now >= _next_recommendation_at(cfg, runtime, now)):
+                    try:
+                        if llm_client is None:
+                            llm_client = _get_primary_llm_client_from_env()
+                        _generate_recommendations(loop, llm_client)
+                    except PermissionError:
+                        raise
+                    except Exception as exc:
+                        _save_hash(redis_client, RUNTIME_KEY, _recommendation_failure(cfg, runtime, exc, time.time()))
+                        raise
             except PermissionError as exc:
                 logger.warning("[Tater Tube] Server authorization was revoked: %s", exc)
                 redis_client.hdel(SETTINGS_KEY, "token", "core_id")
