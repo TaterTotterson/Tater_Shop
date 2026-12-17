@@ -131,7 +131,7 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
         images.library = types.SimpleNamespace(delete_image=removed.append)
         with patch.dict(sys.modules, {"tater.images": images}), patch.object(self.core, "_api_request", api):
             asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=5))
-        self.assertEqual(events[0][2], {"profile_id": "household", "model": "local", "ready": True, "preload": True})
+        self.assertEqual(events[0][2], {"profile_id": "household", "model": "local:scene-v2", "ready": True, "preload": True})
         self.assertEqual(events[-1][1], "tater/core/retro-art/complete")
         self.assertEqual(events[-1][2]["id"], "j1")
         self.assertEqual(prompts[0][1], "generate")
@@ -142,7 +142,139 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
             self.assertEqual(pixels.size, (240,124))
             self.assertEqual(pixels.mode, "P")
             self.assertLessEqual(len(pixels.getcolors()),64)
-        self.assertIn("movie or TV series", self.core._retro_art_prompt({"title":"At Sea", "kind":"show"}))
+        self.assertIn("TV series", self.core._retro_art_prompt({"title":"At Sea", "kind":"show"}))
+
+    def test_scene_director_only_sees_catalog_details_and_varies_each_title(self):
+        calls = []
+        subjects = {
+            "Studio Hour": "A red on-air lamp above a radio microphone and a tangled pair of headphones.",
+            "Frost Circuit": "A lime go-kart fishtails between two striped ice gates kicking up blue shards.",
+        }
+
+        async def chat(**kwargs):
+            item = json.loads(kwargs["messages"][1]["content"])
+            calls.append(item)
+            return {"message": {"content": subjects[item["title"]]}}
+
+        with patch.object(self.core, "_get_primary_llm_client_from_env",
+                          return_value=types.SimpleNamespace(chat=chat)):
+            for title, kind in zip(subjects, ["series", "game"]):
+                job = {"title": title, "kind": kind, "description": "catalog", "genre": "comedy",
+                       "id": "private", "history": "private", "prompt": "private"}
+                prompt = self.core._retro_art_prompt(job, asyncio.run(self.core._scene_direction(job)))
+                self.assertIn(title, prompt)
+                self.assertIn(subjects[title], prompt)
+                self.assertNotIn("silhouette", prompt)
+                self.assertNotIn("indigo", prompt)
+                self.assertNotIn("private", str(calls))
+        self.assertEqual(calls[1]["kind"], "video game")
+        self.assertIn("signature object", self.core._retro_art_prompt({"title": "Mystery", "kind": "movie"}))
+        self.assertIn("gameplay", self.core._retro_art_prompt({"title": "Mystery", "kind": "game"}))
+
+    def test_title_only_job_waits_for_a_scene_instead_of_caching_a_guess(self):
+        images = types.ModuleType("tater.images")
+        images.generation = images.library = types.SimpleNamespace()
+        with patch.dict(sys.modules, {"tater.images": images}), \
+             patch.object(self.core, "_get_primary_llm_client_from_env", return_value=None):
+            self.assertEqual(asyncio.run(self.core._render_retro_art({"title": "Arena", "kind": "game"})), "")
+
+    def test_compact_render_uses_shared_locks_and_cleans_up_after_failure(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as root:
+            engine = types.SimpleNamespace(
+                render_lock=threading.Lock(), compute_lock=threading.Lock(), root=lambda: Path(root),
+                executable=lambda: "sd-cli", model_args=lambda model: ["-m", model],
+                render_options=lambda _: ["--steps", "30"],
+            )
+
+            async def render(args, work):
+                self.assertTrue(engine.render_lock.locked() and engine.compute_lock.locked())
+                self.assertEqual(args[args.index("--width")+1], "640")
+                self.assertEqual(args[args.index("--height")+1], "320")
+                self.assertEqual((work / "prompt.txt").read_text(), "arcade scene")
+                self.assertIn("selected-model", args)
+                (work / "image.png").write_bytes(b"image")
+
+            gen = types.SimpleNamespace(
+                engine=engine, runtime=types.SimpleNamespace(renderer=lambda _: None),
+                _run_engine=render, require_model=lambda _: "selected-model",
+            )
+            self.assertEqual(asyncio.run(self.core._compact_render(gen, "arcade scene")), b"image")
+
+            def resident(work, prompt, width, height, source, cancel):
+                self.assertEqual((width, height, source), (640, 320, None))
+                (work / "image.png").write_bytes(b"resident")
+                return True
+
+            gen.runtime.renderer = lambda _: types.SimpleNamespace(render=resident)
+            self.assertEqual(asyncio.run(self.core._compact_render(gen, "arcade scene")), b"resident")
+            gen.runtime.renderer = lambda _: None
+
+            async def failed(*args):
+                raise RuntimeError("failed")
+
+            gen._run_engine = failed
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                asyncio.run(self.core._compact_render(gen, "arcade scene"))
+            self.assertFalse(engine.render_lock.locked() or engine.compute_lock.locked())
+            self.assertFalse(list(Path(root).iterdir()))
+
+    def test_invalid_game_and_menu_replies_retry_only_the_failed_request(self):
+        calls = []
+
+        async def chat(**kwargs):
+            name = kwargs["function_name"]
+            calls.append((name, kwargs["temperature"]))
+            if len(calls) == 1:
+                raise ValueError("Native structured output did not match the supplied schema")
+            if len(calls) == 2:
+                body = {"games": [{"id": "g1", "reason": "Puzzle time."}]}
+            else:
+                title = "Unknown" if len(calls) == 3 else "Puzzle"
+                body = {"message": "Want to play?", "suggestion": {"title": title, "kind": "play", "source": "game"}}
+            return {"message": {"content": json.dumps(body)}}
+
+        model = types.SimpleNamespace(chat=chat)
+        loop = asyncio.new_event_loop()
+        try:
+            data = {"game_candidates": [{"id": "real", "title": "Puzzle"}]}
+            games = self.core._select_games(loop, model, data, [], "Tater")
+            self.assertEqual(games[0]["id"], "real")
+            message = self.core._generate_main_menu_message(loop, model, global_events=[], picks=games, client=FakeRedis())
+            self.assertEqual(message["message"], "Want to play?")
+            self.assertEqual(message["suggestion"]["title"], "Puzzle")
+            self.assertEqual([t for _, t in calls], [0.35, 0.1, 0.35, 0.1])
+        finally:
+            loop.close()
+
+    def test_two_invalid_replies_still_publish_eligible_games_once(self):
+        client = FakeRedis()
+        client.hset(self.core.SETTINGS_KEY, mapping={"server_url": "http://fixture", "token": "session"})
+        client.set(self.core.CONTEXT_KEY, json.dumps({"events": []}))
+        published, attempts = [], []
+
+        def api(method, path, **kwargs):
+            if method == "GET":
+                return {"game_candidates": [{"id":"g", "title":"Arcade"}, {"id":"h", "title":"Arcade"},
+                                            {"id":"i", "title":"Puzzle"}]}
+            published.append(kwargs["payload"])
+            return {}
+
+        async def chat(**kwargs):
+            attempts.append(kwargs["function_name"])
+            return {"message": {"content": '{"games":[{"id":"invented","reason":"invalid"}]}'}}
+
+        loop = asyncio.new_event_loop()
+        try:
+            with patch.object(self.core, "_api_request", side_effect=api), \
+                 patch.object(self.core, "_generate_main_menu_message", return_value={}):
+                result = self.core._generate_recommendations_impl(loop, types.SimpleNamespace(chat=chat), client)
+        finally:
+            loop.close()
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(published), 1)
+        self.assertEqual([r["id"] for r in published[0]["game_picks"]], ["g", "i"])
+        self.assertEqual(len(result["game_picks"]), 2)
 
     def test_watch_and_play_share_a_refresh_but_not_their_prompts_or_slots(self):
         client = FakeRedis()

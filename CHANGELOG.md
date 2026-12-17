@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-16 — Tater Tube Core 1.6.1
+
+- Retro pixel art now uses the setting, action, distinctive props and colors
+  of each movie, series or game. Your primary language model plans a scene
+  from catalog details. Your local Generate model draws it. Existing picks
+  request fresh art automatically, and original artwork stays available.
+- Compatible Tater installations render wide 640 × 320 scenes directly
+  for Retro. These temporary images stay out of your gallery. Regular
+  Tater Tube players keep their usual posters and recommendations.
+- Tater retries an invalid response once for Watch, Play and the main menu.
+  If both Play responses are invalid, Retro gets eligible games ranked by
+  the server using play history and favorites.
+
 ## 2026-12-16 — Tater Tube Core 1.6.0
 
 - Tater’s Picks now chooses games alongside movies and TV during the same
