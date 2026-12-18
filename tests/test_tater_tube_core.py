@@ -333,7 +333,8 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
         images.library = types.SimpleNamespace(delete_image=removed.append)
         with patch.dict(sys.modules, {"tater.images": images}), patch.object(self.core, "_api_request", api):
             asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=5))
-        self.assertEqual(events[0][2], {"profile_id": "household", "model": "local:scene-v2", "ready": True, "preload": True})
+        self.assertEqual(events[0][2], {"profile_id": "household", "model": "local:scene-v2", "ready": True, "preload": True,
+                                       "covers": True, "edit": False, "cover_ready": True, "cover_id": ""})
         self.assertEqual(events[-1][1], "tater/core/retro-art/complete")
         self.assertEqual(events[-1][2]["id"], "j1")
         self.assertEqual(prompts[0][1], "generate")
@@ -379,6 +380,107 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
         with patch.dict(sys.modules, {"tater.images": images}), \
              patch.object(self.core, "_get_primary_llm_client_from_env", return_value=None):
             self.assertEqual(asyncio.run(self.core._render_retro_art({"title": "Arena", "kind": "game"})), "")
+
+    def test_cover_worker_edits_reference_outside_picks_window(self):
+        from io import BytesIO
+        from PIL import Image
+
+        client = FakeRedis()
+        client.hashes[self.core.SETTINGS_KEY] = {"server_url": "http://fixture", "token": "session"}
+        client.hashes["tater:image_generation"] = {"generate": "local", "edit": "reference"}
+        stop, calls, deleted = threading.Event(), [], []
+        src, edited = BytesIO(), BytesIO()
+        Image.new("RGB", (320, 480), "#aa0000").save(src, "JPEG")
+        Image.new("RGB", (512, 768), "#f07020").save(edited, "PNG")
+
+        async def render(prompt, *, mode, source):
+            calls.append((prompt, mode, source))
+            return types.SimpleNamespace(item=types.SimpleNamespace(id="temporary"), image_bytes=edited.getvalue())
+
+        def api(method, path, **kwargs):
+            payload = kwargs["payload"]
+            calls.append(payload)
+            if path.endswith("/claim"):
+                return {"job": {"id": "abc", "kind": "movie", "title": "At Sea", "cover": True,
+                                "reference": base64.b64encode(src.getvalue()).decode("ascii")}}
+            stop.set()
+            return {}
+
+        images = types.ModuleType("tater.images")
+        images.generation = types.SimpleNamespace(
+            selected_models=lambda _: {"generate": "local", "edit": "reference"},
+            require_model=lambda _: True, render_image=render,
+        )
+        images.library = types.SimpleNamespace(delete_image=deleted.append)
+        with patch.dict(sys.modules, {"tater.images": images}), patch.object(self.core, "_api_request", api), \
+             patch.object(self.core, "_scene_direction") as planner:
+            asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=5))
+        planner.assert_not_called()
+        self.assertFalse(calls[0]["ready"])
+        self.assertTrue(calls[0]["cover_ready"] and calls[0]["edit"])
+        prompt, mode, reference = calls[1]
+        self.assertEqual((mode, reference), ("edit", src.getvalue()))
+        self.assertIn("At Sea", prompt)
+        self.assertIn("16-bit pixel art", prompt)
+        self.assertTrue(calls[2]["cover"])
+        self.assertEqual(calls[2]["id"], "abc")
+        self.assertEqual(deleted, ["temporary"])
+        with Image.open(BytesIO(base64.b64decode(calls[2]["png"]))) as pixels:
+            self.assertEqual(pixels.size, (256, 384))
+            self.assertEqual(pixels.mode, "P")
+
+    def test_cover_without_reference_uses_picks_direction(self):
+        from io import BytesIO
+        from PIL import Image
+
+        image = BytesIO()
+        Image.new("RGB", (512, 512), "#006655").save(image, "PNG")
+        images = types.ModuleType("tater.images")
+        images.generation = images.library = object()
+        with patch.dict(sys.modules, {"tater.images": images}), \
+             patch.object(self.core, "_compact_render", return_value=image.getvalue()) as render, \
+             patch.object(self.core, "_scene_direction", return_value="A castle underneath the waves.") as scene:
+            job = {"title": "Sea Quest", "kind": "game", "cover": True, "reference": ""}
+            encoded = asyncio.run(self.core._render_retro_art(job))
+            scene.assert_awaited_once_with(job)
+            self.assertIn("castle underneath", render.call_args.args[1])
+            self.assertIn("Square game cover", render.call_args.args[1])
+            self.assertIsNone(render.call_args.kwargs["source"])
+            with Image.open(BytesIO(base64.b64decode(encoded))) as pixels:
+                self.assertEqual(pixels.size, (320, 320))
+            with self.assertRaises(ValueError):
+                asyncio.run(self.core._render_retro_art(dict(job, reference="://invalid")))
+
+    def test_edit_model_uses_reference_in_both_render_paths(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as root:
+            engine = types.SimpleNamespace(
+                render_lock=threading.Lock(), compute_lock=threading.Lock(), root=lambda: Path(root),
+                executable=lambda: "sd-cli", model_args=lambda model: ["-m", model],
+                render_options=lambda _: [],
+            )
+
+            def prepare(data, path):
+                path.write_bytes(data)
+                return 320, 448
+
+            def resident(work, prompt, width, height, source, cancel):
+                self.assertEqual((width, height, source.read_bytes()), (320, 448, b"ref"))
+                (work / "image.png").write_bytes(b"resident")
+                return True
+
+            async def cli(args, work):
+                self.assertIn("edit", args)
+                self.assertEqual(Path(args[args.index("--ref-image")+1]).read_bytes(), b"ref")
+                (work / "image.png").write_bytes(b"cli")
+
+            gen = types.SimpleNamespace(engine=engine, runtime=types.SimpleNamespace(renderer=lambda _: resident_worker),
+                                        require_model=lambda mode: mode, _run_engine=cli, prepare_reference=prepare)
+            resident_worker = types.SimpleNamespace(render=resident)
+            self.assertEqual(asyncio.run(self.core._compact_render(gen, "cover", source=b"ref")), b"resident")
+            resident_worker = None
+            self.assertEqual(asyncio.run(self.core._compact_render(gen, "cover", source=b"ref")), b"cli")
+            self.assertFalse(engine.render_lock.locked() or engine.compute_lock.locked())
 
     def test_compact_render_uses_shared_locks_and_cleans_up_after_failure(self):
         from tempfile import TemporaryDirectory

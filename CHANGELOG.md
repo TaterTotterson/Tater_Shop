@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-17 — Tater Tube Core 1.8.0
+
+- Core can now draw pixel covers for movies, TV series and games in
+  Tater Tube Server 2.8.0. Turn on **Pixel art for Retro** in Core and
+  **Settings → Background jobs → Retro pixel art** on the server.
+- Choose **Edit** and **Generate** in **Tater → Images**. Edit redraws
+  your existing poster or box art. If the title has no image, Generate
+  creates a scene from the title and library details, like Tater’s Picks.
+  Existing artwork waits for Edit if that model is unavailable.
+- Core handles one cover at a time, gives Picks priority and follows the
+  server’s playback pause. Library covers can run outside the daily Picks
+  window. No changes to your Picks schedule are needed.
+- Compatible Retro builds show the current cover until the new one is
+  ready. Regular players keep their original posters and box art.
+
 ## 2026-12-17 — Tater Tube Core 1.7.0
 
 - Tater’s Picks now runs once a day at **2 AM** on the computer running

@@ -25,11 +25,11 @@ except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
     _get_primary_llm_client_from_env = get_llm_client_from_env
 
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 MIN_TATER_VERSION = "98.4"
 CORE_DESCRIPTION = (
-    "Schedule personalized picks for movies, TV and Retro games. Add optional pixel art, spoken suggestions "
-    "and a main menu message. Play videos on compatible Tater screens and nearby TVs."
+    "Schedule personalized picks for movies, TV and Retro games. Draw pixel covers for Retro libraries, "
+    "hear spoken suggestions and play videos on compatible Tater screens and nearby TVs."
 )
 TAGS = ["tater-tube", "media", "games", "music", "recommendations", "context", "tts"]
 
@@ -110,7 +110,7 @@ CORE_SETTINGS = {
             "label": "Pixel art for Retro",
             "type": "checkbox",
             "default": True,
-            "description": "Draw scenes after each refresh with your local Generate model. Regular players keep the original art.",
+            "description": "Generate draws Picks and missing covers. Enable Edit in Tater → Images to redraw existing covers. Turn on Retro pixel art in Tube Server to process the library.",
         },
         "tts_enabled": {
             "label": "Spoken suggestions",
@@ -599,7 +599,7 @@ async def _scene_direction(job: Dict[str, Any]) -> str:
     return ""
 
 
-def _retro_art_prompt(job: Dict[str, Any], scene: str = "") -> str:
+def _retro_art_prompt(job: Dict[str, Any], scene: str = "", *, layout: str = "Wide 2:1") -> str:
     context = _art_context(job)
     title, kind = context["title"], context["kind"]
     if not scene:
@@ -612,20 +612,23 @@ def _retro_art_prompt(job: Dict[str, Any], scene: str = "") -> str:
             subject = "Build a dramatic moment around a signature object, costume and location from the film."
         scene = " ".join((subject, context["genre"], context["description"])).strip()
     return (
-        f"Wide 2:1 pixel art illustration of the {kind} {title!r}. {scene} "
+        f"{layout} pixel art illustration of the {kind} {title!r}. {scene} "
         "Make the defining subject large, instantly recognizable even as a tiny thumbnail. "
         "Use the title's own art direction, period and colors. Crisp 16-bit sprite clusters, "
         "expressive poses, readable shapes, clean edges, full bleed. Text-free, no UI, logos or borders."
     )
 
 
-def _retro_art_png(binary: bytes) -> str:
+def _retro_art_png(binary: bytes, *, cover: bool = False) -> str:
     from io import BytesIO
     from PIL import Image, ImageOps
 
     with Image.open(BytesIO(binary), formats=["PNG"]) as source:
-        # The mockup's 480 x 248 frame at half size, displayed with nearest sampling.
-        scene = ImageOps.fit(source.convert("RGB"), (240, 124), method=Image.Resampling.LANCZOS)
+        if cover:
+            # Keep the full composition, including non-square cartridge boxes.
+            scene = ImageOps.contain(source.convert("RGB"), (320, 384), method=Image.Resampling.LANCZOS)
+        else:
+            scene = ImageOps.fit(source.convert("RGB"), (240, 124), method=Image.Resampling.LANCZOS)
         pixels = scene.quantize(colors=64, dither=Image.Dither.NONE)
         pixels.info.clear()
         with BytesIO() as out:
@@ -633,7 +636,8 @@ def _retro_art_png(binary: bytes) -> str:
             return base64.b64encode(out.getvalue()).decode("ascii")
 
 
-async def _compact_render(generation: Any, prompt: str) -> Optional[bytes]:
+async def _compact_render(generation: Any, prompt: str, *, source: Optional[bytes] = None,
+                          width: int = _ART_WIDTH, height: int = _ART_HEIGHT) -> Optional[bytes]:
     """Use Tater's shared renderer at card size without adding a gallery item."""
     import tempfile
     from pathlib import Path
@@ -648,7 +652,9 @@ async def _compact_render(generation: Any, prompt: str) -> Optional[bytes]:
     )):
         return None  # Older Tater releases only expose render_image.
 
-    model = generation.require_model("generate")
+    if source is not None and not callable(getattr(generation, "prepare_reference", None)):
+        return None
+    model = generation.require_model("edit" if source is not None else "generate")
     if not engine.render_lock.acquire(blocking=False):
         raise RuntimeError("Image renderer is busy.")
     acquired = False
@@ -659,12 +665,16 @@ async def _compact_render(generation: Any, prompt: str) -> Optional[bytes]:
         with tempfile.TemporaryDirectory(prefix=".render-", dir=engine.root()) as folder:
             work = Path(folder)
             output = work / "image.png"
+            reference = None
+            if source is not None:
+                reference = work / "reference.png"
+                width, height = await asyncio.to_thread(generation.prepare_reference, source, reference)
             worker = runtime.renderer(model)
             rendered = False
             if worker:
                 cancel = threading.Event()
                 task = asyncio.create_task(asyncio.to_thread(
-                    worker.render, work, prompt, _ART_WIDTH, _ART_HEIGHT, None, cancel
+                    worker.render, work, prompt, width, height, reference, cancel
                 ))
                 try:
                     rendered = await asyncio.shield(task)
@@ -678,7 +688,8 @@ async def _compact_render(generation: Any, prompt: str) -> Optional[bytes]:
                 options = await asyncio.to_thread(engine.render_options, model)
                 await run([
                     str(engine.executable()), "--prompt-file", str(prompt_path), "--output", str(output),
-                    *engine.model_args(model), "--width", str(_ART_WIDTH), "--height", str(_ART_HEIGHT),
+                    *engine.model_args(model), "--width", str(width), "--height", str(height),
+                    *(["--ref-image", str(reference)] if reference else []),
                     *options,
                 ], work)
             return output.read_bytes()
@@ -691,18 +702,42 @@ async def _compact_render(generation: Any, prompt: str) -> Optional[bytes]:
 async def _render_retro_art(job: Dict[str, Any]) -> str:
     from tater.images import generation, library
 
-    scene = await _scene_direction(job)
-    if not scene and not (_text(job.get("description")) or _text(job.get("genre"))):
-        # A bare ROM title can produce unrelated art. Keep the original cover
-        # and let the server retry after the language model is available.
-        return ""
-    prompt = _retro_art_prompt(job, scene)
-    binary = await _compact_render(generation, prompt)
+    cover = job.get("cover") is True
+    reference = job.get("reference") if cover else None
+    source = None
+    layout, width, height = "Wide 2:1", _ART_WIDTH, _ART_HEIGHT
+    if cover:
+        if job.get("kind") == "game":
+            layout, width, height = "Square game cover", 512, 512
+        else:
+            layout, width, height = "Vertical 2:3 poster", 512, 768
+    if reference:
+        if not isinstance(reference, str) or len(reference) > (512 << 10):
+            raise ValueError("Invalid Retro cover reference.")
+        source = base64.b64decode(reference, validate=True)
+        if not source:
+            raise ValueError("Empty Retro cover reference.")
+        context = _art_context(job)
+        prompt = (
+            f"Redraw the supplied {context['kind']} cover for {context['title']!r} as 16-bit pixel art. "
+            "Keep the original composition, crop, characters, poses, recognizable props, lighting and palette. "
+            "Preserve the main title if present. Do not invent lettering or add logos, borders or UI. "
+            "Use crisp sprite clusters, clean edges, expressive silhouettes and bold readable shapes."
+        )
+    else:
+        scene = await _scene_direction(job)
+        if not cover and not scene and not (_text(job.get("description")) or _text(job.get("genre"))):
+            return ""
+        prompt = _retro_art_prompt(job, scene, layout=layout)
+    binary = await _compact_render(generation, prompt, source=source, width=width, height=height)
     if binary is not None:
-        return _retro_art_png(binary)
-    result = await generation.render_image(prompt, mode="generate")
+        return _retro_art_png(binary, cover=cover)
+    if source is not None:
+        result = await generation.render_image(prompt, mode="edit", source=source)
+    else:
+        result = await generation.render_image(prompt, mode="generate")
     try:
-        return _retro_art_png(result.image_bytes)
+        return _retro_art_png(result.image_bytes, cover=cover)
     finally:
         # The existing generator saves every call. Only discard this call's
         # temporary full-size image, never search or remove other gallery items.
@@ -721,11 +756,26 @@ def _art_window_open(cfg: Dict[str, str], client: Any) -> bool:
     return published > 0 and 0 <= time.time() - published < _RETRO_ART_BATCH_SECONDS
 
 
+def _retro_render_available(mode: str, client: Any, *, allow_busy: bool = False) -> bool:
+    try:
+        from tater.images import generation
+        if mode == "edit" and not generation.selected_models(client).get("edit"):
+            return False
+        try:
+            generation.require_model(mode)
+            return True
+        except generation.ImageGenerationUnavailable as exc:
+            return allow_busy and exc.code == "image_busy"
+    except (ImportError, AttributeError):
+        return False
+
+
 async def _retro_art_loop(stop: threading.Event, client: Any) -> None:
     """Render one job at a time, independently of TTS, pairing and text picks."""
     task = None
     active = None
     job_id = ""
+    cover = False
     last_status = None
     next_poll = 0.0
     try:
@@ -748,7 +798,8 @@ async def _retro_art_loop(stop: threading.Event, client: Any) -> None:
                         png = ""
                     await asyncio.to_thread(
                         _api_request, "POST", "tater/core/retro-art/complete", settings=cfg,
-                        payload={"profile_id": profile, "id": job_id, "png": png},
+                        payload={"profile_id": profile, "id": job_id, "png": png,
+                                 **({"cover": True} if cover else {})},
                         timeout=12, redis_obj=client,
                     )
                     next_poll = time.monotonic() + 2
@@ -756,21 +807,27 @@ async def _retro_art_loop(stop: threading.Event, client: Any) -> None:
                     last_status = status
                     # No polling on disabled installations after the off signal.
                     next_poll = time.monotonic() + 8
-                    ready = bool(model and not task and _art_window_open(cfg, client))
-                    if ready:
-                        from tater.images import generation
-                        try:
-                            generation.require_model("generate")
-                        except generation.ImageGenerationUnavailable:
-                            ready = False
+                    # Library work is independent of the daily Picks window. Both
+                    # share one render slot and the server gives Picks priority.
+                    available = bool(model and not task and _retro_render_available("generate", client))
+                    ready = available and _art_window_open(cfg, client)
+                    edit = bool(model and _retro_render_available("edit", client, allow_busy=True))
                     reply = await asyncio.to_thread(
                         _api_request, "POST", "tater/core/retro-art/claim", settings=cfg,
                         payload={"profile_id": profile, "model": f"{model}:{_ART_STYLE}" if model else "",
-                                 "ready": ready, "preload": True},
+                                 "ready": ready, "preload": True, "covers": True, "edit": edit,
+                                 "cover_ready": available, "cover_id": job_id if cover and task else ""},
                         timeout=10, redis_obj=client,
                     )
                     job = reply.get("job") if isinstance(reply, dict) else None
-                    if ready and isinstance(job, dict) and _text(job.get("id")):
+                    if task and cover and isinstance(reply, dict) and reply.get("cancel_cover"):
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        task = None
+                    if available and isinstance(job, dict) and _text(job.get("id")):
+                        cover = job.get("cover") is True
+                        if not cover and not ready:
+                            continue
                         active = status
                         job_id = _text(job["id"])
                         task = asyncio.create_task(asyncio.wait_for(_render_retro_art(job), timeout=540))
