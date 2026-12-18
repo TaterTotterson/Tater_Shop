@@ -419,7 +419,10 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
         self.assertFalse(calls[0]["ready"])
         self.assertTrue(calls[0]["cover_ready"] and calls[0]["edit"])
         prompt, mode, reference = calls[1]
-        self.assertEqual((mode, reference), ("edit", src.getvalue()))
+        self.assertEqual(mode, "edit")
+        with Image.open(BytesIO(reference)) as prepared:
+            self.assertEqual(prepared.size, (256, 384))
+            self.assertGreater(prepared.convert("RGB").getpixel((0, 0))[0], 150)
         self.assertIn("At Sea", prompt)
         self.assertIn("16-bit pixel art", prompt)
         self.assertTrue(calls[2]["cover"])
@@ -446,10 +449,54 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
             self.assertIn("castle underneath", render.call_args.args[1])
             self.assertIn("Square game cover", render.call_args.args[1])
             self.assertIsNone(render.call_args.kwargs["source"])
+            self.assertEqual((render.call_args.kwargs["width"], render.call_args.kwargs["height"]), (320, 320))
+            for kind in ("movie", "show"):
+                asyncio.run(self.core._render_retro_art(dict(job, kind=kind)))
+                self.assertEqual((render.call_args.kwargs["width"], render.call_args.kwargs["height"]), (256, 384))
             with Image.open(BytesIO(base64.b64decode(encoded))) as pixels:
                 self.assertEqual(pixels.size, (320, 320))
             with self.assertRaises(ValueError):
                 asyncio.run(self.core._render_retro_art(dict(job, reference="://invalid")))
+
+    def test_reference_resize_preserves_box_shape_and_skips_small_images(self):
+        from io import BytesIO
+        from PIL import Image
+
+        for size, expected in [((800, 800), (320, 320)), ((640, 400), (320, 200)),
+                               ((320, 480), (256, 384)), ((240, 320), (240, 320))]:
+            original = BytesIO()
+            Image.new("RGB", size, "#fe6a00").save(original, "JPEG")
+            raw = original.getvalue()
+            prepared = self.core._retro_cover_reference(raw)
+            with Image.open(BytesIO(prepared)) as image:
+                self.assertEqual(image.size, expected)
+            if size == expected:
+                self.assertEqual(prepared, raw)
+
+    def test_successful_library_covers_claim_next_without_sleep(self):
+        client = FakeRedis()
+        client.hashes[self.core.SETTINGS_KEY] = {"server_url": "http://fixture", "token": "session"}
+        stop, events = threading.Event(), []
+
+        def api(method, path, **kwargs):
+            payload = kwargs["payload"]
+            if path.endswith("/claim"):
+                self.assertTrue(payload["cover_ready"])
+                events.append("claim")
+                return {"job": {"cover": True, "id": str(len(events)), "title": "Island", "kind": "show"}}
+            events.append(payload["id"])
+            if len(events) == 4:
+                stop.set()
+            return {}
+
+        with patch.object(self.core, "_api_request", api), \
+             patch.object(self.core, "_retro_art_model", return_value="local"), \
+             patch.object(self.core, "_retro_render_available", return_value=True), \
+             patch.object(self.core, "_render_retro_art", return_value="image"), \
+             patch.object(self.core.asyncio, "sleep") as idle:
+            asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=3))
+        idle.assert_not_awaited()
+        self.assertEqual(events, ["claim", "1", "claim", "3"])
 
     def test_edit_model_uses_reference_in_both_render_paths(self):
         from tempfile import TemporaryDirectory

@@ -25,7 +25,7 @@ except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
     _get_primary_llm_client_from_env = get_llm_client_from_env
 
 
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 MIN_TATER_VERSION = "98.4"
 CORE_DESCRIPTION = (
     "Schedule personalized picks for movies, TV and Retro games. Draw pixel covers for Retro libraries, "
@@ -542,6 +542,10 @@ _ART_STYLE = "scene-v2"
 # day so players can still retrieve the finished images between batches.
 _RETRO_ART_BATCH_SECONDS = 4 * 3600
 _ART_WIDTH, _ART_HEIGHT = 640, 320
+# Render library art at its final pixel grid. These sizes are multiples of 64.
+_COVER_POSTER = (256, 384)
+_COVER_GAME = (320, 320)
+_COVER_BOUNDS = (_COVER_GAME[0], _COVER_POSTER[1])
 
 
 def _art_context(job: Dict[str, Any]) -> Dict[str, str]:
@@ -619,6 +623,23 @@ def _retro_art_prompt(job: Dict[str, Any], scene: str = "", *, layout: str = "Wi
     )
 
 
+def _retro_cover_reference(binary: bytes) -> bytes:
+    """Tater's Edit renderer derives its canvas from the reference dimensions."""
+    from io import BytesIO
+    from PIL import Image, ImageOps
+
+    with Image.open(BytesIO(binary), formats=["PNG", "JPEG", "WEBP"]) as source:
+        if source.width * source.height > 32_000_000:
+            raise ValueError("Oversized Retro cover reference.")
+        if source.width <= _COVER_BOUNDS[0] and source.height <= _COVER_BOUNDS[1]:
+            return binary
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        image.thumbnail(_COVER_BOUNDS, Image.Resampling.LANCZOS)
+        with BytesIO() as out:
+            image.save(out, format="PNG", compress_level=1)
+            return out.getvalue()
+
+
 def _retro_art_png(binary: bytes, *, cover: bool = False) -> str:
     from io import BytesIO
     from PIL import Image, ImageOps
@@ -626,7 +647,7 @@ def _retro_art_png(binary: bytes, *, cover: bool = False) -> str:
     with Image.open(BytesIO(binary), formats=["PNG"]) as source:
         if cover:
             # Keep the full composition, including non-square cartridge boxes.
-            scene = ImageOps.contain(source.convert("RGB"), (320, 384), method=Image.Resampling.LANCZOS)
+            scene = ImageOps.contain(source.convert("RGB"), _COVER_BOUNDS, method=Image.Resampling.LANCZOS)
         else:
             scene = ImageOps.fit(source.convert("RGB"), (240, 124), method=Image.Resampling.LANCZOS)
         pixels = scene.quantize(colors=64, dither=Image.Dither.NONE)
@@ -708,15 +729,16 @@ async def _render_retro_art(job: Dict[str, Any]) -> str:
     layout, width, height = "Wide 2:1", _ART_WIDTH, _ART_HEIGHT
     if cover:
         if job.get("kind") == "game":
-            layout, width, height = "Square game cover", 512, 512
+            layout, (width, height) = "Square game cover", _COVER_GAME
         else:
-            layout, width, height = "Vertical 2:3 poster", 512, 768
+            layout, (width, height) = "Vertical 2:3 poster", _COVER_POSTER
     if reference:
         if not isinstance(reference, str) or len(reference) > (512 << 10):
             raise ValueError("Invalid Retro cover reference.")
         source = base64.b64decode(reference, validate=True)
         if not source:
             raise ValueError("Empty Retro cover reference.")
+        source = await asyncio.to_thread(_retro_cover_reference, source)
         context = _art_context(job)
         prompt = (
             f"Redraw the supplied {context['kind']} cover for {context['title']!r} as 16-bit pixel art. "
@@ -802,6 +824,11 @@ async def _retro_art_loop(stop: threading.Event, client: Any) -> None:
                                  **({"cover": True} if cover else {})},
                         timeout=12, redis_obj=client,
                     )
+                    if cover and png:
+                        # Recheck settings and ask the server for the next job right
+                        # away. The server still checks playback and Picks first.
+                        next_poll = 0.0
+                        continue
                     next_poll = time.monotonic() + 2
                 if _paired(cfg) and (status != last_status or (model and time.monotonic() >= next_poll)):
                     last_status = status
@@ -835,7 +862,11 @@ async def _retro_art_loop(stop: threading.Event, client: Any) -> None:
                 # Older servers and transient render errors must not unpair Core.
                 logger.debug("[Tater Tube] Retro art unavailable: %s", type(exc).__name__)
                 next_poll = time.monotonic() + 45
-            await asyncio.sleep(1)
+            if cover and task:
+                # Wake on completion without cancelling a render at the heartbeat.
+                await asyncio.wait({task}, timeout=1)
+            else:
+                await asyncio.sleep(1)
     finally:
         if task:
             task.cancel()

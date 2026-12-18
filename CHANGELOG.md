@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-18 — Tater Tube Core 1.8.1
+
+- Retro library covers now take less work to draw. Core generates new movie
+  and TV posters at 256 × 384 and game covers at 320 × 320. It also scales
+  down large posters and box art before sending them to Edit.
+- After a successful cover, Core checks for the next one immediately. It
+  still draws one at a time, gives Tater’s Picks priority and respects
+  the server’s playback pause.
+- Your existing covers and Tater’s Picks stay as they are. No settings
+  changes or regeneration are needed.
+
 ## 2026-12-17 — Tater Tube Core 1.8.0
 
 - Core can now draw pixel covers for movies, TV series and games in
