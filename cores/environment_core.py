@@ -8,7 +8,7 @@ import logging
 import math
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape as html_escape
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote
@@ -16,7 +16,7 @@ from urllib.parse import quote
 from helpers import extract_json, llm_structured_chat, redis_client
 from tateros import integration_store as integration_store_module
 
-__version__ = "1.6.10"
+__version__ = "1.6.11"
 MIN_TATER_VERSION = "59"
 CORE_DESCRIPTION = "AI-interpreted weather orchestration across local sensors, configured providers, forecasts, and named-place lookups."
 TAGS = ["environment", "weather", "sensors", "telemetry"]
@@ -2442,6 +2442,10 @@ def _weather_api_snapshot_for_location(
             minimum=1,
             maximum=14,
         )
+        # WeatherAPI counts from today, even for a single requested future day.
+        if request_args.get("date"):
+            wanted = datetime.strptime(request_args["date"], "%Y-%m-%d").date()
+            days = min(14, max(days, (wanted - datetime.now().date()).days + 1))
         data, error = module.fetch_weatherapi_forecast(
             location=location,
             days=days,
@@ -3704,7 +3708,9 @@ def _forecast_condition(snapshot: Dict[str, Any]) -> str:
     return _reading_display(snapshot, "weather_api_condition")
 
 
-def _weatherapi_hourly_rows(snapshot: Dict[str, Any], *, units: str, limit: int = 24) -> List[Dict[str, str]]:
+def _weatherapi_hourly_rows(
+    snapshot: Dict[str, Any], *, units: str, limit: int = 24, date_filter: str = "",
+) -> List[Dict[str, str]]:
     raw = snapshot.get("raw") if isinstance(snapshot.get("raw"), dict) else {}
     current = raw.get("current") if isinstance(raw.get("current"), dict) else {}
     forecast = raw.get("forecast") if isinstance(raw.get("forecast"), dict) else {}
@@ -3712,6 +3718,8 @@ def _weatherapi_hourly_rows(snapshot: Dict[str, Any], *, units: str, limit: int 
     out: List[Dict[str, str]] = []
     for forecast_day in forecast.get("forecastday") or []:
         if not isinstance(forecast_day, dict):
+            continue
+        if date_filter and _text(forecast_day.get("date")) != date_filter:
             continue
         for hour in forecast_day.get("hour") or []:
             if not isinstance(hour, dict):
@@ -5263,13 +5271,15 @@ def _hydra_ai_json_object(content: Any) -> Dict[str, Any]:
     return parsed
 
 
-def _hydra_normalized_filter_args(raw: Dict[str, Any], original: Dict[str, Any]) -> Dict[str, Any]:
+def _hydra_normalized_filter_args(
+    raw: Dict[str, Any], original: Dict[str, Any], *, now: Optional[datetime] = None,
+) -> Dict[str, Any]:
     source = raw if isinstance(raw, dict) else {}
     original = original if isinstance(original, dict) else {}
     request_type = _clean_key(source.get("request_type"))
     measurement = _clean_key(source.get("measurement"))
     location_scope = _clean_key(source.get("location_scope"))
-    day_hint = _clean_key(source.get("day"))
+    day_hint = _clean_key(original.get("day") or source.get("day"))
     temperature_focus = _clean_key(source.get("temperature_focus"))
 
     if request_type not in HYDRA_INTENT_REQUEST_TYPES:
@@ -5308,7 +5318,16 @@ def _hydra_normalized_filter_args(raw: Dict[str, Any], original: Dict[str, Any])
     else:
         out["area"] = "outside"
 
-    date_text = _text(source.get("date"))
+    limit = original.get("limit") or original.get("days") or source.get("limit") or source.get("days")
+    if limit not in (None, ""):
+        out["limit"] = _hydra_limit(limit, default=7)
+    date_text = _text(original.get("date") or source.get("date"))
+    if (
+        request_type == "forecast" and not date_text
+        and day_hint in {"today", "tonight", "tomorrow"} and out.get("limit", 1) == 1
+    ):
+        today = (now or datetime.now()).date()
+        date_text = (today + timedelta(days=1 if day_hint == "tomorrow" else 0)).isoformat()
     if date_text:
         try:
             datetime.strptime(date_text, "%Y-%m-%d")
@@ -5323,21 +5342,15 @@ def _hydra_normalized_filter_args(raw: Dict[str, Any], original: Dict[str, Any])
     units = _clean_key(source.get("units"))
     if units in {"us", "metric"}:
         out["units"] = units
-    hours = source.get("hours")
+    hours = original.get("hours") if original.get("hours") not in (None, "") else source.get("hours")
     if hours not in (None, ""):
-        out["hours"] = _as_int(hours, 12, minimum=0, maximum=48)
-    limit = source.get("limit", source.get("days"))
-    if limit not in (None, ""):
-        out["limit"] = _hydra_limit(limit, default=7)
+        out["hours"] = _as_int(str(hours), 12, minimum=0, maximum=48)
 
     # Explicit structured arguments are authoritative after the AI has interpreted the request.
-    for key in ("category", "provider", "source", "integration", "sensor", "date", "day", "units"):
+    for key in ("category", "provider", "source", "integration", "sensor", "units"):
         value = _text(original.get(key))
         if value:
             out[key] = value
-    for key in ("hours", "limit"):
-        if original.get(key) not in (None, ""):
-            out[key] = _as_int(original.get(key), out.get(key) or 12, minimum=0 if key == "hours" else 1, maximum=48 if key == "hours" else 80)
     out["weather_intent"] = {
         "schema_version": WEATHER_INTENT_SCHEMA_VERSION,
         "request_type": request_type,
@@ -5367,79 +5380,98 @@ async def _hydra_ai_normalize_environment_args(
     request_text = _hydra_request_text(args, origin)
     if llm_client is None:
         raise EnvironmentIntentError("AI environment interpretation is unavailable.")
-    if not request_text and not any(
-        _text((args or {}).get(key))
-        for key in ("area", "room", "location", "category", "provider", "source", "integration", "sensor", "query", "date", "day")
-    ):
+    args = args or {}
+    # The request may come from origin, but account and task metadata are not filters.
+    explicit = {
+        key: args[key]
+        for key in (
+            "location", "area", "room", "sensor", "provider", "source", "integration", "category",
+            "request_type", "type", "measurement", "location_scope", "date", "day", "days", "limit",
+            "hours", "units", "temperature_focus",
+        )
+        if args.get(key) not in (None, "")
+    }
+    if not request_text and not explicit:
         raise EnvironmentIntentError("No environment request was provided.")
-
-    context = _hydra_filter_context(payload)
+    now = datetime.now().astimezone()
     user_payload = {
         "weather_intent_schema_version": WEATHER_INTENT_SCHEMA_VERSION,
         "request": request_text,
-        "current_tool_arguments": dict(args or {}),
-        "available_environment_context": context,
-        "today": datetime.now().astimezone().date().isoformat(),
-        "timezone": datetime.now().astimezone().tzname() or "local timezone",
+        "explicit_arguments": explicit,
+        "available_environment_context": _hydra_filter_context(payload),
+        "today": now.date().isoformat(),
+        "timezone": now.tzname() or "local timezone",
     }
     system_prompt = (
-        "Convert the user's environment or weather request into one strict JSON object. Do not answer the request. "
-        "Ignore chat mentions, user names, assistant names, and punctuation when interpreting the location. Never infer or invent a named place. "
-        "A named place is allowed only when the user or explicit arguments clearly provide a city, region, country, postal code, airport, "
-        "landmark, or latitude/longitude. Words such as home, here, outside, outdoors, local, near me, my location, and where I am mean "
-        "location_scope=local_outdoor and location=null. A room, yard, patio, named local area, or sensor means location_scope=local_area. "
-        "Preserve explicit tool arguments and use available context to match real area, sensor, and provider names. "
-        "Return exactly these keys: request_type, measurement, location_scope, location, area, sensor, provider, date, day, days, hours, units, temperature_focus. "
-        "request_type is current or forecast. measurement is general, condition, temperature, humidity, wind, rain, snow, pressure, solar, "
-        "air_quality, lightning, pollen, alerts, battery, system, or other. location_scope is local_outdoor, local_area, or named_place. "
-        "location is populated only for named_place. area or sensor is required for local_area. date is YYYY-MM-DD or null and relative dates "
-        "must be resolved using today. day is current, today, tonight, tomorrow, weekend, or null. days is 1-14, hours is 0-48, units is "
-        "us, metric, or null, and temperature_focus is current, high, low, both, or null. Use forecast for future times, highs, lows, tonight, "
-        "tomorrow, or later. Output JSON only."
+        "Interpret the weather or sensor request without answering it. Preserve explicit arguments. "
+        "Use forecast for requested forecasts, highs, lows, and future times. Use current for readings now. "
+        "Use general for an overall weather report. Resolve a single requested date as YYYY-MM-DD using today. "
+        "Default to local_outdoor for weather at home, here, outside or with no place specified. "
+        "Ignore mentions and user names. Use named_place with location only for an explicit geographic place. "
+        "For a room, local area or sensor use local_area with its area or sensor name. "
+        "Match real names from the context. Only specify provider or units when requested. "
+        "Omit irrelevant optional fields."
     )
-    try:
-        response = await llm_structured_chat(
-            llm_client,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
-            native_system_prompt=(
-                "Interpret the environment or weather request without answering it. Preserve explicit arguments, "
-                "match real context names, never invent a named place, and resolve relative dates using today. "
-                "Treat home/here/local as local outdoor context and rooms, areas, or sensors as local areas."
-            ),
-            schema={
-                "type": "object",
-                "properties": {
-                    "request_type": {"type": "string", "enum": ["current", "forecast"]},
-                    "measurement": {"type": "string", "enum": ["general", "condition", "temperature", "humidity", "wind", "rain", "snow", "pressure", "solar", "air_quality", "lightning", "pollen", "alerts", "battery", "system", "other"]},
-                    "location_scope": {"type": "string", "enum": ["local_outdoor", "local_area", "named_place"]},
-                    "location": {"type": ["string", "null"]},
-                    "area": {"type": ["string", "null"]},
-                    "sensor": {"type": ["string", "null"]},
-                    "provider": {"type": ["string", "null"]},
-                    "date": {"type": ["string", "null"]},
-                    "day": {"type": ["string", "null"]},
-                    "days": {"type": ["integer", "null"]},
-                    "hours": {"type": ["integer", "null"]},
-                    "units": {"type": ["string", "null"]},
-                    "temperature_focus": {"type": ["string", "null"]},
-                },
-                "required": ["request_type", "measurement", "location_scope", "location", "area", "sensor", "provider", "date", "day", "days", "hours", "units", "temperature_focus"],
-                "additionalProperties": False,
-            },
-            function_name="submit_environment_request",
-            temperature=0.0,
-            max_tokens=280,
-            timeout_ms=25_000,
-        )
-    except Exception as exc:
-        logger.warning("[Environment] AI filter normalization failed: %s", exc)
-        raise EnvironmentIntentError("The AI environment interpretation failed.") from exc
-
-    parsed = _hydra_ai_json_object((response.get("message") or {}).get("content"))
-    return _hydra_normalized_filter_args(parsed, dict(args or {}))
+    schema = {
+        "type": "object",
+        "properties": {
+            "request_type": {"type": "string", "enum": sorted(HYDRA_INTENT_REQUEST_TYPES)},
+            "measurement": {"type": "string", "enum": sorted(HYDRA_INTENT_MEASUREMENTS)},
+            "location_scope": {"type": "string", "enum": sorted(HYDRA_INTENT_LOCATION_SCOPES)},
+            "location": {"type": ["string", "null"]},
+            "area": {"type": ["string", "null"]},
+            "sensor": {"type": ["string", "null"]},
+            "provider": {"type": ["string", "null"]},
+            "date": {"type": ["string", "null"]},
+            "day": {"type": ["string", "null"], "enum": [*sorted(HYDRA_INTENT_DAY_HINTS), None]},
+            "days": {"type": ["integer", "null"], "minimum": 1, "maximum": 14},
+            "hours": {"type": ["integer", "null"], "minimum": 0, "maximum": 48},
+            "units": {"type": ["string", "null"], "enum": ["us", "metric", None]},
+            "temperature_focus": {"type": ["string", "null"], "enum": [*sorted(HYDRA_INTENT_TEMPERATURE_FOCUS), None]},
+        },
+        "required": ["request_type", "measurement", "location_scope"],
+        "additionalProperties": False,
+    }
+    # Only retry interpretation. Never replay the task, look up a place or poll a provider here.
+    deadline = time.monotonic() + 25
+    for attempt in range(2):
+        try:
+            response = await llm_structured_chat(
+                llm_client,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                ],
+                schema=schema,
+                function_name="submit_environment_request",
+                temperature=0.0,
+                max_tokens=360,
+                timeout_ms=max(1, int((deadline - time.monotonic()) * 1000)),
+            )
+            parsed = _hydra_ai_json_object((response.get("message") or {}).get("content"))
+            return _hydra_normalized_filter_args(parsed, args, now=now)
+        except EnvironmentIntentError as exc:
+            # Conditional requirements such as a missing city must never default to home.
+            logger.warning("[Environment] Invalid weather interpretation: %s", exc)
+            raise
+        except Exception as exc:
+            issue = ""
+            if isinstance(exc, ValueError) and str(exc) == (
+                "Native structured output for submit_environment_request did not match the supplied schema"
+            ):
+                # Older Tater builds report the same error without field details.
+                issue = getattr(exc, "schema_issue", "invalid native tool call")
+            if issue and not attempt and time.monotonic() < deadline:
+                logger.warning("[Environment] Retrying weather interpretation (%s)", issue)
+                system_prompt += (
+                    f" Correct the previous response ({issue}). Call submit_environment_request once. "
+                    "Include request_type, measurement and location_scope using exact allowed values. "
+                    "Include the requested place, room, sensor and time details when applicable. "
+                    "Use integers for counts and omit unused fields."
+                )
+                continue
+            logger.warning("[Environment] Weather interpretation failed (%s)", issue or type(exc).__name__)
+            raise EnvironmentIntentError("The AI environment interpretation failed.") from exc
 
 
 def _hydra_environment_payload(client: Any = None) -> Dict[str, Any]:
@@ -5576,9 +5608,11 @@ def _hydra_forecast_payload(args: Dict[str, Any], client: Any, payload: Dict[str
     if date_filter:
         daily_rows = [row for row in daily_rows if _text(row.get("date")) == date_filter]
     daily_limit = _hydra_limit(args.get("limit"), default=7)
-    hourly_limit = _hydra_limit(args.get("hours"), default=12)
+    hourly_limit = _as_int(str(args.get("hours")), 12, minimum=0, maximum=48)
     daily_rows = daily_rows[:daily_limit]
-    hourly_rows = _weatherapi_hourly_rows(forecast_snapshot, units=units, limit=hourly_limit)
+    hourly_rows = _weatherapi_hourly_rows(
+        forecast_snapshot, units=units, limit=hourly_limit, date_filter=date_filter,
+    ) if hourly_limit else []
     last = _age_label(forecast_snapshot.get("received_at"))
     stale_after_s = int(settings.get("stale_after_minutes") or DEFAULT_STALE_AFTER_MINUTES) * 60
     if provider == "wunderground":

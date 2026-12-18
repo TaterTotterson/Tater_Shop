@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-18 — Environment Core 1.6.11
+
+- Weather and sensor requests now work when the model leaves out unused
+  details. If the model returns an invalid tool call, Core tries once more
+  without repeating earlier actions in a scheduled task.
+- Forecasts for today, tonight and tomorrow now use the requested day
+  even when the model leaves out the calendar date. Hourly results follow
+  the same date filter.
+- For a single future day in a named place, Core now requests enough
+  WeatherAPI.com forecast days to reach that date.
+
 ## 2026-12-18 — Tater Tube Core 1.8.1
 
 - Retro library covers now take less work to draw. Core generates new movie

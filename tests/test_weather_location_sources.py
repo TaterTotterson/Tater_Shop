@@ -7,6 +7,7 @@ import sys
 import time
 import types
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote
 from unittest.mock import Mock, patch
@@ -583,6 +584,143 @@ class EnvironmentKernelCurrentSourceTests(unittest.TestCase):
         schema = llm.calls[0]["schema"]
         self.assertEqual(schema["properties"]["days"]["type"], ["integer", "null"])
         self.assertEqual(schema["properties"]["hours"]["type"], ["integer", "null"])
+
+    def test_compact_morning_forecast_reads_only_today_from_the_configured_cache(self):
+        core = self.core
+        today = datetime.now().date()
+        llm = FakeLLM({
+            "request_type": "forecast", "measurement": "general", "location_scope": "local_outdoor",
+            "day": "today",
+        })
+        module = types.SimpleNamespace(
+            cached_daily_forecast=Mock(return_value={
+                "fetched_at": time.time(),
+                "daily": [
+                    {"date": str(today), "condition": "Clear"},
+                    {"date": str(today + timedelta(days=1)), "condition": "Rain"},
+                ],
+            }),
+            fetch_daily_forecast=Mock(side_effect=AssertionError("Unexpected provider fetch")),
+        )
+        payload = {"settings": {"forecast_provider": "wunderground"}, "snapshot": {}}
+        with (
+            patch.object(core, "_hydra_environment_payload", return_value=payload),
+            patch.object(core.integration_store_module, "integration_module", return_value=module),
+        ):
+            result = asyncio.run(core.run_hydra_kernel_tool(
+                tool_id="environment_conditions", redis_client=object(), llm_client=llm,
+                args={"request": "Get today's weather forecast", "origin": {"scope": "private-task"}},
+            ))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([row["condition"] for row in result["forecast"]["daily"]], ["Clear"])
+        module.cached_daily_forecast.assert_called_once_with()
+        module.fetch_daily_forecast.assert_not_called()
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(llm.calls[0]["schema"]["required"], ["request_type", "measurement", "location_scope"])
+        self.assertNotIn("private-task", json.dumps(llm.calls[0]["messages"]))
+
+    def test_retry_only_invalid_native_interpretation_on_both_kernel_tools(self):
+        core = self.core
+        for tool, handler in (
+            ("environment_conditions", "_environment_conditions_kernel"),
+            ("environment_sensors", "_environment_sensors_kernel"),
+        ):
+            error = ValueError("Native structured output for submit_environment_request did not match the supplied schema")
+            if tool == "environment_sensors":
+                error.schema_issue = "invalid field measurement"
+            llm = FakeLLM(error, {
+                "request_type": "current", "measurement": "humidity",
+                "location_scope": "local_area", "area": "Office",
+            })
+            with (
+                self.subTest(tool=tool),
+                patch.object(core, "_hydra_environment_payload", return_value={}) as read,
+                patch.object(core, handler, return_value={"ok": True}) as execute,
+                self.assertLogs("environment_core", level="WARNING") as logs,
+            ):
+                result = asyncio.run(core.run_hydra_kernel_tool(
+                    tool_id=tool, args={"request": "Show office humidity sensors"},
+                    llm_client=llm, redis_client=object(),
+                ))
+                self.assertTrue(result["ok"])
+                read.assert_called_once()
+                execute.assert_called_once()
+                self.assertEqual(execute.call_args.args[0]["area"], "Office")
+                first, second = llm.calls
+                self.assertEqual(first["messages"][1], second["messages"][1])
+                self.assertNotEqual(first["messages"][0], second["messages"][0])
+                self.assertLessEqual(second["timeout_ms"], first["timeout_ms"])
+                if hasattr(error, "schema_issue"):
+                    self.assertIn("invalid field measurement", logs.output[0])
+
+    def test_interpretation_failure_stays_bounded_and_never_guesses_home(self):
+        core = self.core
+        mismatch = ValueError("Native structured output for submit_environment_request did not match the supplied schema")
+        for responses in (
+            (mismatch, mismatch),
+            (TimeoutError("private-detail"),),
+            (ValueError("private-detail"),),
+            (_weather_intent(location_scope="named_place", location=None),),
+            (_weather_intent(location_scope="local_area", area=None),),
+        ):
+            llm = FakeLLM(*responses)
+            with (
+                self.subTest(error=type(responses[0]).__name__),
+                patch.object(core, "_hydra_environment_payload", return_value={}),
+                patch.object(core, "_environment_conditions_kernel") as execute,
+                patch.object(core, "_hydra_payload_with_weatherapi_location") as lookup,
+                self.assertLogs("environment_core", level="WARNING") as logs,
+            ):
+                result = asyncio.run(core.run_hydra_kernel_tool(
+                    tool_id="environment_conditions", args={"request": "Weather in private-detail"},
+                    llm_client=llm, redis_client=object(),
+                ))
+                self.assertEqual(result["code"], "environment_interpretation_failed")
+                self.assertEqual(len(llm.calls), len(responses))
+                self.assertNotIn("private-detail", str(logs.output) + str(result))
+                execute.assert_not_called()
+                lookup.assert_not_called()
+
+    def test_forecast_days_filter_hourly_data_and_respect_explicit_windows(self):
+        core = self.core
+        now = datetime(2026, 12, 31, 21)
+        intent = {"request_type": "forecast", "measurement": "general", "location_scope": "local_outdoor",
+                  "day": "tomorrow"}
+        forecast = {"forecastday": [
+            {"date": "2026-12-31", "hour": [{"time": "Thursday", "temp_f": 45}]},
+            {"date": "2027-01-01", "hour": [{"time": "Friday", "temp_f": 51}]},
+        ]}
+        payload = {"settings": {"forecast_provider": "weather_api"},
+                   "provider_snapshots": {"weather_api": {"raw": {"forecast": forecast}}}}
+        args = core._hydra_normalized_filter_args(intent, {"units": "us"}, now=now)
+        result = core._hydra_forecast_payload(args, None, payload)["forecast"]
+        self.assertEqual([item["date"] for item in result["daily"]], ["2027-01-01"])
+        self.assertEqual([item["time"] for item in result["hourly"]], ["Friday"])
+        args = core._hydra_normalized_filter_args(intent, {"units": "us", "date": "2026-12-31", "hours": 0}, now=now)
+        result = core._hydra_forecast_payload(args, None, payload)["forecast"]
+        self.assertEqual([item["date"] for item in result["daily"]], ["2026-12-31"])
+        self.assertEqual(result["hourly"], [])
+        args = core._hydra_normalized_filter_args(dict(intent, day="today"), {"days": 2}, now=now)
+        self.assertNotIn("date", args)
+        self.assertEqual(args["limit"], 2)
+
+    def test_named_place_lookup_includes_the_requested_future_day(self):
+        core = self.core
+        tomorrow = datetime.now().date() + timedelta(days=1)
+        module = types.SimpleNamespace(
+            read_weatherapi_settings=Mock(return_value={"DEFAULT_DAYS": 1}),
+            fetch_weatherapi_forecast=Mock(return_value=({"location": {"name": "Chicago"}}, "")),
+        )
+        with (
+            patch.object(core, "_weather_api_configured", return_value=(True, "")),
+            patch.object(core, "_integration_module", return_value=module),
+            patch.object(core, "_normalize_weatherapi_forecast", return_value=[]),
+            patch.object(core, "_snapshot_from_readings", return_value={}),
+        ):
+            _, error = core._weather_api_snapshot_for_location("Chicago", {"date": str(tomorrow), "limit": 1})
+        self.assertFalse(error)
+        module.fetch_weatherapi_forecast.assert_called_once()
+        self.assertEqual(module.fetch_weatherapi_forecast.call_args.kwargs["days"], 2)
 
     def test_environment_ai_is_required(self) -> None:
         with self.assertRaises(self.core.EnvironmentIntentError):
