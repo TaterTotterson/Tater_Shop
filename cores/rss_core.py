@@ -1,9 +1,11 @@
 # cores/rss_core.py
 import asyncio
+import calendar
 import time
 import os
 import json
 import feedparser
+import hashlib
 import logging
 import requests
 import threading
@@ -17,7 +19,7 @@ except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
     _get_primary_llm_client_from_env = get_llm_client_from_env
 from notify import core_notifier_platforms, dispatch_notification, notifier_destination_catalog
 from rss_store import get_all_feeds, set_feed, update_feed, ensure_feed, delete_feed
-__version__ = "1.0.14"
+__version__ = "1.0.15"
 
 
 logger = logging.getLogger("rss")
@@ -1147,6 +1149,50 @@ class RSSManager:
         )
         return bool(enabled_notifiers)
 
+    @staticmethod
+    def _dashboard_entries(url, feed, now):
+        """Collect today's dated entries from the same response used for delivery."""
+        source = " ".join(str(feed.feed.get("title") or "").split())[:72]
+        if "://" in source:
+            source = ""
+        feed_key = hashlib.sha256(url.encode()).hexdigest()
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
+        for entry in feed.entries:
+            parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+            title = " ".join(str(entry.get("title") or "").split())[:160]
+            if not title or not parsed:
+                continue
+            try:
+                # feedparser supplies UTC tuples. Keep the existing delivery cursor separate.
+                ts = calendar.timegm(parsed)
+                if ts > now or time.strftime("%Y-%m-%d", time.localtime(ts)) != today:
+                    continue
+            except (TypeError, ValueError, OverflowError, OSError, IndexError):
+                continue
+            identity = str(entry.get("id") or entry.get("link") or title.casefold())
+            yield {"feed": feed_key, "source": source, "published": ts, "title": title,
+                   "story": hashlib.sha256(identity.encode()).hexdigest()}
+
+    def _dashboard_headlines(self, feeds, latest, now):
+        """Retain a bounded daily history per feed, including stories that rolled off the feed."""
+        enabled = {hashlib.sha256(url.encode()).hexdigest() for url, cfg in feeds.items() if cfg.get("enabled")}
+        try:
+            previous = json.loads(self.redis.hget(_RSS_RUNTIME_KEY, "dashboard_headlines") or "[]")
+        except Exception:
+            previous = []
+        start = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+        current = {}
+        for item in (previous if isinstance(previous, list) else []) + latest:
+            if not isinstance(item, dict) or not isinstance(item.get("feed"), str) or item["feed"] not in enabled:
+                continue
+            if not isinstance(item.get("published"), (int, float)) or not start <= item["published"] <= now:
+                continue
+            if isinstance(item.get("story"), str) and item.get("title"):
+                current.setdefault(item["feed"], {})[item["story"]] = item
+        return json.dumps([row for group in current.values()
+                           for row in sorted(group.values(), key=lambda item: item["published"], reverse=True)[:500]],
+                          ensure_ascii=False, separators=(",", ":"))
+
     async def poll_once(self, stop_event=None) -> Dict[str, Any]:
         global _RSS_TASK_STARTED_AT
         if not _RSS_TASK_LOCK.acquire(blocking=False):
@@ -1155,14 +1201,15 @@ class RSSManager:
         _RSS_TASK_STARTED_AT = started_at
         checked_count = 0
         posted_count = 0
+        feeds = {}
+        headlines = []
         errors: List[str] = []
         idle = False
         try:
-            if not self.any_notifier_enabled():
-                idle = True
-                logger.info("[RSS] No notifier routes are enabled. Polling is idle.")
-            else:
-                feeds = self.get_feeds()
+            notify = self.any_notifier_enabled()
+            feeds = self.get_feeds()
+            idle = not any(cfg.get("enabled") for cfg in feeds.values())
+            if not idle:
                 for feed_url, feed_cfg in feeds.items():
                     if stop_event and stop_event.is_set():
                         break
@@ -1176,6 +1223,9 @@ class RSSManager:
                         if parsed_feed.bozo:
                             raise RuntimeError(str(parsed_feed.bozo_exception or "Feed parsing failed."))
 
+                        headlines.extend(self._dashboard_entries(feed_url, parsed_feed, time.time()))
+                        if not notify:
+                            continue
                         feed_title = parsed_feed.feed.get("title", feed_url)
 
                         def get_entry_ts(entry) -> float:
@@ -1226,6 +1276,7 @@ class RSSManager:
                     "run_count": str(run_count),
                     "checked_count": str(checked_count),
                     "posted_count": str(posted_count),
+                    "dashboard_headlines": self._dashboard_headlines(feeds, headlines, finished_at),
                     "status": "idle" if idle else "error" if errors else "ok",
                 },
             )
@@ -1326,7 +1377,7 @@ def get_core_system_tasks(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
     interval = _get_poll_interval()
     finished_at = number("last_finished_ts", number("last_run_ts"))
     manager = RSSManager(llm_client=None)
-    notifier_ready = manager.any_notifier_enabled()
+    feeds_enabled = any(cfg.get("enabled") for cfg in manager.get_feeds().values())
     return {
         "label": "RSS Core",
         "order": 50,
@@ -1334,7 +1385,7 @@ def get_core_system_tasks(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
             {
                 "id": "feed_check",
                 "label": "Feed Check",
-                "description": "Checks enabled RSS feeds and delivers the newest unseen item through configured routes.",
+                "description": "Updates the daily dashboard roundup and delivers the newest unseen item through configured routes.",
                 "interval_seconds": interval,
                 "running": _RSS_TASK_LOCK.locked(),
                 "started_at": _RSS_TASK_STARTED_AT,
@@ -1343,7 +1394,7 @@ def get_core_system_tasks(*, redis_client=None, **_kwargs) -> Dict[str, Any]:
                 "next_run_at": finished_at + interval if finished_at else 0.0,
                 "last_error": _clean_text(raw.get("last_error")),
                 "run_count": int(number("run_count")),
-                "status": "idle" if notifier_ready else "waiting",
+                "status": "idle" if feeds_enabled else "waiting",
                 "requires_running": True,
                 "order": 10,
             }

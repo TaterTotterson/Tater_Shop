@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - compatibility with older Tater runtimes.
     _tater_agent_lab_path = None
 
 from dotenv import load_dotenv
-__version__ = "1.2.7"
+__version__ = "1.2.8"
 MIN_TATER_VERSION = "98"
 
 load_dotenv()
@@ -4521,6 +4521,23 @@ async def run_hydra_kernel_tool(
     )
 
 
+def _dashboard_attempt(completed: bool) -> None:
+    """Count scheduler attempts, without retaining reminders or delivery targets."""
+    try:
+        day = datetime.now().date().isoformat()
+        key = "ai_task:dashboard"
+        previous = redis_client.hgetall(key) or {}
+        if previous.get("day") != day:
+            previous = {}
+        redis_client.hset(key, mapping={
+            "day": day,
+            "completed": str(int(previous.get("completed") or 0) + int(completed)),
+            "failed": str(int(previous.get("failed") or 0) + int(not completed)),
+        })
+    except Exception:
+        logger.debug("Could not record scheduler totals")
+
+
 def run(stop_event: Optional[object] = None):
     reconciliation = _reconcile_recurring_due_queue()
     queued = 0
@@ -4632,6 +4649,7 @@ def run(stop_event: Optional[object] = None):
                 logger.info("[AI Tasks] Reminder %s queued to %s.", reminder_id, delivery_name)
             except Exception as e:
                 retry_ts = _retry_due(reminder_id, reminder, e)
+                _dashboard_attempt(False)
                 logger.error(
                     "[AI Tasks] Failed to enqueue reminder %s: %s; retrying at %.3f.",
                     reminder_id,
@@ -4641,6 +4659,7 @@ def run(stop_event: Optional[object] = None):
                 continue
 
             _pop_due(reminder_id)
+            _dashboard_attempt(True)
             meta = dict(reminder.get("meta") or {}) if isinstance(reminder.get("meta"), dict) else {}
             meta.pop("retry_count", None)
             meta.pop("last_error", None)

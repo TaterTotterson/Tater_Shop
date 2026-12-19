@@ -917,7 +917,7 @@ if not callable(_coerce_evidence):
                 continue
             out.append(text)
         return out[:12]
-__version__ = "1.1.7"
+__version__ = "1.1.8"
 CORE_DESCRIPTION = "Continuous semantic and episodic memory with profile cards, temporal corrections, on-demand recall, and bounded background extraction."
 
 
@@ -1896,6 +1896,7 @@ def _memory_consolidate_doc(doc: Dict[str, Any], *, scope: str, now_ts: Optional
 
 def _run_memory_consolidation(redis_obj: Any, settings: Dict[str, Any], *, now_ts: Optional[float] = None) -> Dict[str, int]:
     ts_now = float(now_ts if now_ts is not None else time.time())
+    expired_facts = 0
     changed_docs = 0
     changed_facts = 0
     profile_cards = 0
@@ -1918,6 +1919,7 @@ def _run_memory_consolidation(redis_obj: Any, settings: Dict[str, Any], *, now_t
                     save_doc(redis_obj, key, doc, now=ts_now)
                     changed_docs += 1
                     changed_facts += changes
+                    expired_facts += expired
                 if scope == "user":
                     _memory_profile_card(
                         redis_obj,
@@ -1928,7 +1930,8 @@ def _run_memory_consolidation(redis_obj: Any, settings: Dict[str, Any], *, now_t
                     profile_cards += 1
             except Exception:
                 logger.exception("[memory_core] consolidation failed for %s", key)
-    return {"consolidated_docs": changed_docs, "consolidated_facts": changed_facts, "profile_cards": profile_cards}
+    return {"consolidated_docs": changed_docs, "consolidated_facts": changed_facts,
+            "last_cleanup_expired": expired_facts, "profile_cards": profile_cards}
 
 
 def _memory_retrieval_feedback(redis_obj: Any, owner_doc_key: str, result_ids: List[str]) -> None:
@@ -3728,6 +3731,7 @@ def _process_scope(
     _clear_memory_extraction_failure(platform, history_scope_id)
 
     updated_facts = 0
+    added_facts = revised_facts = retired_facts = 0
     updated_docs = 0
 
     if write_room_memory:
@@ -3739,6 +3743,7 @@ def _process_scope(
         if _scrub_non_schema_room_facts(room_doc, now=ts_now) > 0:
             room_changed = True
         for obs in observations.get("room", []):
+            before = len(room_doc.get("facts") or {})
             if merge_observation(
                 room_doc,
                 obs,
@@ -3747,6 +3752,10 @@ def _process_scope(
                 allow_new_keys=True,
                 now=ts_now,
             ):
+                if len(room_doc.get("facts") or {}) > before:
+                    added_facts += 1
+                else:
+                    revised_facts += 1
                 updated_facts += 1
                 room_changed = True
         room_removal_keys = [
@@ -3756,6 +3765,7 @@ def _process_scope(
         ]
         removed_room_facts = retire_fact_keys(room_doc, room_removal_keys, reason="ended", now=ts_now)
         if removed_room_facts > 0:
+            retired_facts += removed_room_facts
             updated_facts += removed_room_facts
             room_changed = True
         if room_changed:
@@ -3830,6 +3840,7 @@ def _process_scope(
             if _scrub_non_schema_user_facts(user_doc, now=ts_now) > 0:
                 user_changed = True
             for obs in rows:
+                before = len(user_doc.get("facts") or {})
                 if merge_observation(
                     user_doc,
                     obs,
@@ -3838,6 +3849,10 @@ def _process_scope(
                     allow_new_keys=True,
                     now=ts_now,
                 ):
+                    if len(user_doc.get("facts") or {}) > before:
+                        added_facts += 1
+                    else:
+                        revised_facts += 1
                     updated_facts += 1
                     user_changed = True
             user_removal_keys = [
@@ -3847,6 +3862,7 @@ def _process_scope(
             ]
             removed_user_facts = retire_fact_keys(user_doc, user_removal_keys, reason="ended", now=ts_now)
             if removed_user_facts > 0:
+                retired_facts += removed_user_facts
                 updated_facts += removed_user_facts
                 user_changed = True
             if legacy_doc is not None and forget_fact_keys(legacy_doc, user_removal_keys) > 0:
@@ -3880,6 +3896,9 @@ def _process_scope(
     )
     return {
         "processed_messages": len(normalized_messages),
+        "added_facts": added_facts,
+        "revised_facts": revised_facts,
+        "retired_facts": retired_facts,
         "updated_facts": updated_facts,
         "updated_docs": updated_docs,
         "extraction_attempted": 1,
@@ -3891,6 +3910,7 @@ def _run_cycle(llm_client: Any, settings: Dict[str, Any]) -> Dict[str, int]:
     enabled_with_history = 0
     processed_messages = 0
     updated_facts = 0
+    added_facts = revised_facts = retired_facts = 0
     updated_docs = 0
     scanned_scopes = 0
     extraction_attempts = 0
@@ -3913,6 +3933,9 @@ def _run_cycle(llm_client: Any, settings: Dict[str, Any]) -> Dict[str, int]:
             )
             processed_messages += int(result.get("processed_messages") or 0)
             updated_facts += int(result.get("updated_facts") or 0)
+            added_facts += int(result.get("added_facts") or 0)
+            revised_facts += int(result.get("revised_facts") or 0)
+            retired_facts += int(result.get("retired_facts") or 0)
             updated_docs += int(result.get("updated_docs") or 0)
             extraction_attempts += int(result.get("extraction_attempted") or 0)
             failed_scopes += int(result.get("failed_scopes") or 0)
@@ -3927,6 +3950,9 @@ def _run_cycle(llm_client: Any, settings: Dict[str, Any]) -> Dict[str, int]:
         "enabled_platform_count": enabled_with_history,
         "scanned_scopes": scanned_scopes,
         "processed_messages": processed_messages,
+        "added_facts": added_facts,
+        "revised_facts": revised_facts,
+        "retired_facts": retired_facts,
         "updated_facts": updated_facts,
         "updated_docs": updated_docs,
         "extraction_attempts": extraction_attempts,
@@ -3981,6 +4007,11 @@ def _run_memory_cycle_once(llm_client: Any, settings: Dict[str, Any]) -> Dict[st
                 "scanned_scopes": str(stats.get("scanned_scopes") or 0),
                 "processed_messages": str(stats.get("processed_messages") or 0),
                 "updated_facts": str(stats.get("updated_facts") or 0),
+                "added_facts": str(stats.get("added_facts") or 0),
+                "revised_facts": str(stats.get("revised_facts") or 0),
+                "retired_facts": str(stats.get("retired_facts") or 0),
+                **({"last_cleanup_expired": str(stats["last_cleanup_expired"])}
+                   if "last_cleanup_expired" in stats else {}),
                 "updated_docs": str(stats.get("updated_docs") or 0),
                 "extraction_attempts": str(stats.get("extraction_attempts") or 0),
                 "failed_scopes": str(stats.get("failed_scopes") or 0),

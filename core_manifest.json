@@ -5,7 +5,7 @@
       "id": "ai_task",
       "name": "AI Task Scheduler Core",
       "module_key": "ai_task_core",
-      "version": "1.2.7",
+      "version": "1.2.8",
       "min_tater_version": "98",
       "description": "AI Task Scheduler Core integration core for Tater.",
       "settings_category": "AI Task Scheduler Core Settings",
@@ -13,7 +13,7 @@
       "autostart_key": "ai_task_core_running",
       "tags": [],
       "entry": "cores/ai_task_core.py",
-      "sha256": "c855fa11d58837fdcaab8360bc6ed9f018a96c75dc339e4de1904228d474c793"
+      "sha256": "ad4d8a2b7f8a1d87a7d2192668d6eae7ced2461fae9070c68287ed8cb160dc6c"
     },
     {
       "id": "automation",
@@ -102,7 +102,7 @@
       "id": "memory",
       "name": "Memory Core",
       "module_key": "memory_core",
-      "version": "1.1.7",
+      "version": "1.1.8",
       "min_tater_version": "59",
       "description": "Continuous semantic and episodic memory with profile cards, temporal corrections, on-demand recall, and bounded background extraction.",
       "settings_category": "Memory Core Settings",
@@ -110,7 +110,7 @@
       "autostart_key": "memory_core_running",
       "tags": [],
       "entry": "cores/memory_core.py",
-      "sha256": "d08b578b933584a1dcb156fc8cdbbbddd2e7cc70f38fbc88da7c0594919319a6"
+      "sha256": "c69e047148255f1b47ef2af623caa7959805f4430754daf6f47672b887b77052"
     },
     {
       "id": "meshtastic",
@@ -196,7 +196,7 @@
       "id": "rss",
       "name": "RSS Core",
       "module_key": "rss_core",
-      "version": "1.0.14",
+      "version": "1.0.15",
       "min_tater_version": "59",
       "description": "RSS Core integration core for Tater.",
       "settings_category": "RSS Core Settings",
@@ -204,7 +204,7 @@
       "autostart_key": "rss_core_running",
       "tags": [],
       "entry": "cores/rss_core.py",
-      "sha256": "3c64423c929ae3d6ea0c225393c8e2359081f2aa61f0287a5ece8043db3a61ff"
+      "sha256": "ef8bd1ed336b746eec5de09d922d091b1e253275d48c345c32e81d7ca0178242"
     },
     {
       "id": "tater_tube",

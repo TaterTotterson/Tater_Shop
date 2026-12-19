@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-18 — Daily activity on the Tater Dashboard
+
+- **AI Task Scheduler Core 1.2.8** counts completed and failed runs for
+  the day without storing task descriptions in the dashboard totals.
+- **Memory Core 1.1.8** reports how many facts were added, revised, or
+  retired today.
+- **RSS Core 1.0.15** keeps today's headlines from enabled feeds for the
+  daily roundup, even when delivery is off.
+
 ## 2026-12-18 — Environment Core 1.6.11
 
 - Weather and sensor requests now work when the model leaves out unused
