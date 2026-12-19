@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-19 — Tater Tube Core 1.8.2
+
+- Retro’s **Startup greeting** can recommend one movie or show and one game.
+  A games-only library can get a play suggestion, including a replay when
+  every game has already been played. Use Server 2.8.3 and Retro 2.0.2 for
+  games-only greetings.
+- **Pixel art for Tater’s Picks** uses the configured Generate model to
+  illustrate recommendations. The library cover generation job has been
+  retired.
+
 ## 2026-12-18 — Daily activity on the Tater Dashboard
 
 - **AI Task Scheduler Core 1.2.8** counts completed and failed runs for

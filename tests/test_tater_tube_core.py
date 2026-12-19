@@ -333,8 +333,7 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
         images.library = types.SimpleNamespace(delete_image=removed.append)
         with patch.dict(sys.modules, {"tater.images": images}), patch.object(self.core, "_api_request", api):
             asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=5))
-        self.assertEqual(events[0][2], {"profile_id": "household", "model": "local:scene-v2", "ready": True, "preload": True,
-                                       "covers": True, "edit": False, "cover_ready": True, "cover_id": ""})
+        self.assertEqual(events[0][2], {"profile_id": "household", "model": "local:scene-v2", "ready": True, "preload": True})
         self.assertEqual(events[-1][1], "tater/core/retro-art/complete")
         self.assertEqual(events[-1][2]["id"], "j1")
         self.assertEqual(prompts[0][1], "generate")
@@ -346,6 +345,29 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
             self.assertEqual(pixels.mode, "P")
             self.assertLessEqual(len(pixels.getcolors()),64)
         self.assertIn("TV series", self.core._retro_art_prompt({"title":"At Sea", "kind":"show"}))
+
+    def test_picks_worker_ignores_library_jobs_from_older_servers(self):
+        client = FakeRedis()
+        client.hashes[self.core.SETTINGS_KEY] = {"server_url": "http://fixture", "token": "session"}
+        client.hashes["tater:image_generation"] = {"generate": "local", "edit": "local"}
+        client.hashes[self.core.RUNTIME_KEY] = {"last_recommendation_at": str(time.time())}
+        stop = threading.Event()
+        images = types.ModuleType("tater.images")
+        images.generation = types.SimpleNamespace(
+            selected_models=lambda _: {"generate": "local", "edit": "local"}, require_model=lambda _: True,
+        )
+
+        def legacy_claim(*args, **kwargs):
+            stop.set()
+            return {"job": {"id": "old", "cover": True, "title": "A game", "kind": "game"}}
+
+        with patch.dict(sys.modules, {"tater.images": images}), \
+             patch.object(self.core, "_api_request", side_effect=legacy_claim) as api, \
+             patch.object(self.core, "_render_retro_art") as render:
+            asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=5))
+        self.assertTrue(api.call_args.kwargs["payload"]["ready"])
+        self.assertNotIn("covers", api.call_args.kwargs["payload"])
+        render.assert_not_called()
 
     def test_scene_director_only_sees_catalog_details_and_varies_each_title(self):
         calls = []
@@ -380,154 +402,6 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
         with patch.dict(sys.modules, {"tater.images": images}), \
              patch.object(self.core, "_get_primary_llm_client_from_env", return_value=None):
             self.assertEqual(asyncio.run(self.core._render_retro_art({"title": "Arena", "kind": "game"})), "")
-
-    def test_cover_worker_edits_reference_outside_picks_window(self):
-        from io import BytesIO
-        from PIL import Image
-
-        client = FakeRedis()
-        client.hashes[self.core.SETTINGS_KEY] = {"server_url": "http://fixture", "token": "session"}
-        client.hashes["tater:image_generation"] = {"generate": "local", "edit": "reference"}
-        stop, calls, deleted = threading.Event(), [], []
-        src, edited = BytesIO(), BytesIO()
-        Image.new("RGB", (320, 480), "#aa0000").save(src, "JPEG")
-        Image.new("RGB", (512, 768), "#f07020").save(edited, "PNG")
-
-        async def render(prompt, *, mode, source):
-            calls.append((prompt, mode, source))
-            return types.SimpleNamespace(item=types.SimpleNamespace(id="temporary"), image_bytes=edited.getvalue())
-
-        def api(method, path, **kwargs):
-            payload = kwargs["payload"]
-            calls.append(payload)
-            if path.endswith("/claim"):
-                return {"job": {"id": "abc", "kind": "movie", "title": "At Sea", "cover": True,
-                                "reference": base64.b64encode(src.getvalue()).decode("ascii")}}
-            stop.set()
-            return {}
-
-        images = types.ModuleType("tater.images")
-        images.generation = types.SimpleNamespace(
-            selected_models=lambda _: {"generate": "local", "edit": "reference"},
-            require_model=lambda _: True, render_image=render,
-        )
-        images.library = types.SimpleNamespace(delete_image=deleted.append)
-        with patch.dict(sys.modules, {"tater.images": images}), patch.object(self.core, "_api_request", api), \
-             patch.object(self.core, "_scene_direction") as planner:
-            asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=5))
-        planner.assert_not_called()
-        self.assertFalse(calls[0]["ready"])
-        self.assertTrue(calls[0]["cover_ready"] and calls[0]["edit"])
-        prompt, mode, reference = calls[1]
-        self.assertEqual(mode, "edit")
-        with Image.open(BytesIO(reference)) as prepared:
-            self.assertEqual(prepared.size, (256, 384))
-            self.assertGreater(prepared.convert("RGB").getpixel((0, 0))[0], 150)
-        self.assertIn("At Sea", prompt)
-        self.assertIn("16-bit pixel art", prompt)
-        self.assertTrue(calls[2]["cover"])
-        self.assertEqual(calls[2]["id"], "abc")
-        self.assertEqual(deleted, ["temporary"])
-        with Image.open(BytesIO(base64.b64decode(calls[2]["png"]))) as pixels:
-            self.assertEqual(pixels.size, (256, 384))
-            self.assertEqual(pixels.mode, "P")
-
-    def test_cover_without_reference_uses_picks_direction(self):
-        from io import BytesIO
-        from PIL import Image
-
-        image = BytesIO()
-        Image.new("RGB", (512, 512), "#006655").save(image, "PNG")
-        images = types.ModuleType("tater.images")
-        images.generation = images.library = object()
-        with patch.dict(sys.modules, {"tater.images": images}), \
-             patch.object(self.core, "_compact_render", return_value=image.getvalue()) as render, \
-             patch.object(self.core, "_scene_direction", return_value="A castle underneath the waves.") as scene:
-            job = {"title": "Sea Quest", "kind": "game", "cover": True, "reference": ""}
-            encoded = asyncio.run(self.core._render_retro_art(job))
-            scene.assert_awaited_once_with(job)
-            self.assertIn("castle underneath", render.call_args.args[1])
-            self.assertIn("Square game cover", render.call_args.args[1])
-            self.assertIsNone(render.call_args.kwargs["source"])
-            self.assertEqual((render.call_args.kwargs["width"], render.call_args.kwargs["height"]), (320, 320))
-            for kind in ("movie", "show"):
-                asyncio.run(self.core._render_retro_art(dict(job, kind=kind)))
-                self.assertEqual((render.call_args.kwargs["width"], render.call_args.kwargs["height"]), (256, 384))
-            with Image.open(BytesIO(base64.b64decode(encoded))) as pixels:
-                self.assertEqual(pixels.size, (320, 320))
-            with self.assertRaises(ValueError):
-                asyncio.run(self.core._render_retro_art(dict(job, reference="://invalid")))
-
-    def test_reference_resize_preserves_box_shape_and_skips_small_images(self):
-        from io import BytesIO
-        from PIL import Image
-
-        for size, expected in [((800, 800), (320, 320)), ((640, 400), (320, 200)),
-                               ((320, 480), (256, 384)), ((240, 320), (240, 320))]:
-            original = BytesIO()
-            Image.new("RGB", size, "#fe6a00").save(original, "JPEG")
-            raw = original.getvalue()
-            prepared = self.core._retro_cover_reference(raw)
-            with Image.open(BytesIO(prepared)) as image:
-                self.assertEqual(image.size, expected)
-            if size == expected:
-                self.assertEqual(prepared, raw)
-
-    def test_successful_library_covers_claim_next_without_sleep(self):
-        client = FakeRedis()
-        client.hashes[self.core.SETTINGS_KEY] = {"server_url": "http://fixture", "token": "session"}
-        stop, events = threading.Event(), []
-
-        def api(method, path, **kwargs):
-            payload = kwargs["payload"]
-            if path.endswith("/claim"):
-                self.assertTrue(payload["cover_ready"])
-                events.append("claim")
-                return {"job": {"cover": True, "id": str(len(events)), "title": "Island", "kind": "show"}}
-            events.append(payload["id"])
-            if len(events) == 4:
-                stop.set()
-            return {}
-
-        with patch.object(self.core, "_api_request", api), \
-             patch.object(self.core, "_retro_art_model", return_value="local"), \
-             patch.object(self.core, "_retro_render_available", return_value=True), \
-             patch.object(self.core, "_render_retro_art", return_value="image"), \
-             patch.object(self.core.asyncio, "sleep") as idle:
-            asyncio.run(asyncio.wait_for(self.core._retro_art_loop(stop, client), timeout=3))
-        idle.assert_not_awaited()
-        self.assertEqual(events, ["claim", "1", "claim", "3"])
-
-    def test_edit_model_uses_reference_in_both_render_paths(self):
-        from tempfile import TemporaryDirectory
-        with TemporaryDirectory() as root:
-            engine = types.SimpleNamespace(
-                render_lock=threading.Lock(), compute_lock=threading.Lock(), root=lambda: Path(root),
-                executable=lambda: "sd-cli", model_args=lambda model: ["-m", model],
-                render_options=lambda _: [],
-            )
-
-            def prepare(data, path):
-                path.write_bytes(data)
-                return 320, 448
-
-            def resident(work, prompt, width, height, source, cancel):
-                self.assertEqual((width, height, source.read_bytes()), (320, 448, b"ref"))
-                (work / "image.png").write_bytes(b"resident")
-                return True
-
-            async def cli(args, work):
-                self.assertIn("edit", args)
-                self.assertEqual(Path(args[args.index("--ref-image")+1]).read_bytes(), b"ref")
-                (work / "image.png").write_bytes(b"cli")
-
-            gen = types.SimpleNamespace(engine=engine, runtime=types.SimpleNamespace(renderer=lambda _: resident_worker),
-                                        require_model=lambda mode: mode, _run_engine=cli, prepare_reference=prepare)
-            resident_worker = types.SimpleNamespace(render=resident)
-            self.assertEqual(asyncio.run(self.core._compact_render(gen, "cover", source=b"ref")), b"resident")
-            resident_worker = None
-            self.assertEqual(asyncio.run(self.core._compact_render(gen, "cover", source=b"ref")), b"cli")
-            self.assertFalse(engine.render_lock.locked() or engine.compute_lock.locked())
 
     def test_compact_render_uses_shared_locks_and_cleans_up_after_failure(self):
         from tempfile import TemporaryDirectory
@@ -582,7 +456,9 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
                 body = {"games": [{"id": "g1", "reason": "Puzzle time."}]}
             else:
                 title = "Unknown" if len(calls) == 3 else "Puzzle"
-                body = {"message": "Want to play?", "suggestion": {"title": title, "kind": "play", "source": "game"}}
+                body = {"message": "Want to play Puzzle?", "suggestions": [
+                    {"title": title, "kind": "play", "source": "game_center"}
+                ]}
             return {"message": {"content": json.dumps(body)}}
 
         model = types.SimpleNamespace(chat=chat)
@@ -591,8 +467,10 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
             data = {"game_candidates": [{"id": "real", "title": "Puzzle"}]}
             games = self.core._select_games(loop, model, data, [], "Tater")
             self.assertEqual(games[0]["id"], "real")
-            message = self.core._generate_main_menu_message(loop, model, global_events=[], picks=games, client=FakeRedis())
-            self.assertEqual(message["message"], "Want to play?")
+            message = self.core._generate_main_menu_message(
+                loop, model, global_events=[], picks=[], games=games, client=FakeRedis()
+            )
+            self.assertEqual(message["message"], "Want to play Puzzle?")
             self.assertEqual(message["suggestion"]["title"], "Puzzle")
             self.assertEqual([t for _, t in calls], [0.35, 0.1, 0.35, 0.1])
         finally:
@@ -651,6 +529,24 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
 
         def model(loop, llm, system, payload, **kwargs):
             prompts.append(payload)
+            if "current_games" in payload:
+                self.assertEqual(payload["current_games"][0]["title"], "Wild River")
+                self.assertNotIn("opaque-a", str(payload))
+                if not payload["current_tater_picks"]:
+                    reply = {
+                        "message": "How about playing Wild River?",
+                        "suggestions": [{"title": "Wild River", "kind": "play", "source": "game_center"}],
+                    }
+                    self.assertTrue(kwargs["accept"](reply))
+                    return reply
+                self.assertEqual(payload["current_tater_picks"][0]["title"], "At Sea")
+                reply = {"message": "Watch At Sea or play Wild River.", "suggestions": [
+                    {"title": "At Sea", "kind": "watch", "source": "tater_picks"},
+                    {"title": "Wild River", "kind": "play", "source": "game_center"},
+                ]}
+                self.assertTrue(kwargs["accept"](reply))
+                self.assertFalse(kwargs["accept"]({**reply, "message": "Watch At Sea."}))
+                return reply
             if "game_candidates" in payload:
                 self.assertEqual(payload["game_history"], history)
                 self.assertNotIn("opaque-a", str(payload))
@@ -660,29 +556,55 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
             return {"items": [{"candidate_id": "m"}], "picks_briefing": "Watch At Sea?"}
 
         with patch.object(self.core, "_api_request", side_effect=api), \
-             patch.object(self.core, "_llm_json", side_effect=model), \
-             patch.object(self.core, "_generate_main_menu_message", return_value={}):
+             patch.object(self.core, "_llm_json", side_effect=model):
             result = self.core._generate_recommendations_impl(None, None, client)
-            self.assertEqual(len(prompts), 2)
+            self.assertEqual(len(prompts), 3)
             self.assertEqual(len(published), 1)
             self.assertEqual([r["title"] for r in result["items"]], ["At Sea"])
             self.assertEqual([r["title"] for r in result["game_picks"]], ["Wild River", "Sail"])
             self.assertEqual(published[0]["game_picks"][0], {"id": "opaque-a", "reason": "More RPG quests like River Walk."})
             self.assertEqual(published[0]["picks_briefing"], "Watch At Sea?")
+            self.assertEqual(published[0]["boot_summary"], "Watch At Sea or play Wild River.")
+
             self.assertEqual(len(self.core._recommendation_forms(result)), 3)
             # A game library alone doesn't need a dummy Watch pick.
             data["candidates"] = []
             result = self.core._generate_recommendations_impl(None, None, client)
             self.assertEqual(published[-1]["items"], [])
             self.assertEqual(len(published[-1]["game_picks"]), 2)
-            self.assertEqual(len(prompts), 3)
+            self.assertEqual(published[-1]["boot_summary"], "How about playing Wild River?")
+            self.assertEqual(len(prompts), 5)
             self.assertIn("Watch · 0    Play · 2", str(self.core.get_htmlui_tab_data(redis_client=client)))
             data["game_candidates"] = []
             empty = self.core._generate_recommendations_impl(None, None, client)
             self.assertFalse(self.core._all_picks(empty))
-            self.assertEqual(len(prompts), 3)
+            self.assertEqual(len(prompts), 5)
             self.assertEqual(len(published), 2)
             self.assertEqual(self.core._runtime(client)["recommendation_count"], "0")
+
+    def test_games_only_greeting_uses_played_games_when_there_are_no_new_picks(self):
+        client = FakeRedis()
+        client.hset(self.core.SETTINGS_KEY, mapping={"server_url": "http://tube.local", "token": "secret"})
+        client.set(self.core.CONTEXT_KEY, json.dumps({"events": []}))
+        published = []
+
+        def api(method, path, **kwargs):
+            if method == "GET":
+                return {
+                    "retro_startup_greeting": True,
+                    "candidates": [],
+                    "game_candidates": [],
+                    "game_history": [{"title": "Wild River", "favorite": True, "seconds": 1200}],
+                }
+            published.append(kwargs["payload"])
+            return {}
+
+        with patch.object(self.core, "_api_request", side_effect=api):
+            self.core._generate_recommendations_impl(None, None, client)
+        self.assertEqual(len(published), 1)
+        self.assertEqual(published[0]["items"], [])
+        self.assertEqual(published[0]["game_picks"], [])
+        self.assertEqual(published[0]["boot_summary"], "How about playing Wild River?")
 
     def test_play_uses_alternates_and_excludes_previous_choices_when_possible(self):
         data = {"game_candidates": [{"id": str(i), "title": "Game " + str(i)} for i in range(10)]}
@@ -883,11 +805,11 @@ class TaterTubeCoreAssistantNameTests(unittest.TestCase):
                             "You have been enjoying Super Mario 64. "
                             "My global suggestion is to play Super Mario 64 again."
                         ),
-                        "suggestion": {
+                        "suggestions": [{
                             "title": "Super Mario 64",
                             "kind": "play",
                             "source": "game_center",
-                        },
+                        }],
                     }
                 return {
                     "message": {

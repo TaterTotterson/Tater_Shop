@@ -210,9 +210,9 @@
       "id": "tater_tube",
       "name": "Tater Tube Core",
       "module_key": "tater_tube_core",
-      "version": "1.8.1",
+      "version": "1.8.2",
       "min_tater_version": "98.4",
-      "description": "Schedule personalized picks for movies, TV and Retro games. Draw pixel covers for Retro libraries, hear spoken suggestions and play videos on compatible Tater screens and nearby TVs.",
+      "description": "Schedule personalized picks for movies, TV and Retro games. Add optional pixel art, spoken suggestions and a main menu message. Play videos on compatible Tater screens and nearby TVs.",
       "settings_category": "Tater Tube Core Settings",
       "required_settings_count": 12,
       "autostart_key": "tater_tube_core_running",
@@ -226,7 +226,7 @@
         "tts"
       ],
       "entry": "cores/tater_tube_core.py",
-      "sha256": "abce5a1db1281206aa3723ff95bf25e1b965b287bf4fe3de8e00359f6b674c11"
+      "sha256": "dd5f98a62398621230eb222e4c843ba0afd8ff9841ea739f21305fba5882bb25"
     }
   ]
 }
